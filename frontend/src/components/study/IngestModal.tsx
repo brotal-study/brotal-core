@@ -27,7 +27,7 @@ import {
 } from '../../api/curriculum'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
-import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
+import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   open: boolean
@@ -461,7 +461,8 @@ export default function IngestModal({
               <div className="flex flex-col gap-2">
                 <ProgressBar
                   pct={ingestProgress.pct}
-                  label={`${ingestProgress.label} (${elapsedSec}s)`}
+                  label={ingestProgress.label}
+                  elapsedSec={elapsedSec}
                 />
                 <ol className="space-y-1 rounded-md border border-indigo-200/70 bg-indigo-50/40 px-3 py-2 text-[11px] text-indigo-950 dark:border-indigo-800/60 dark:bg-indigo-950/25 dark:text-indigo-200">
                   <li className={activeStep >= 1 ? 'font-semibold' : 'opacity-60'}>
@@ -495,9 +496,8 @@ export default function IngestModal({
                 disabled={busy || files.length === 0}
                 className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
               >
-                {busy && <ProgressRing pct={ingestProgress.pct} size={14} />}
                 {busy
-                  ? `Procesando ${ingestProgress.pct}% (${elapsedSec}s)`
+                  ? 'Procesando...'
                   : effectiveMode === 'append'
                     ? 'Agregar material al árbol'
                     : 'Generar árbol de estudio'}

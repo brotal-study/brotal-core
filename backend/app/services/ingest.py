@@ -1147,6 +1147,12 @@ def _strip_bullet_lists(story: str) -> str:
         if not stripped:
             cleaned_lines.append("")
             continue
+        # Preservar tablas Markdown intactas
+        if "|" in stripped and (
+            stripped.startswith("|") or stripped.count("|") >= 2 or re.match(r"^\s*:?-{2,}:?\s*\|", stripped)
+        ):
+            cleaned_lines.append(stripped)
+            continue
         s = re.sub(r"^[-*•]\s+", "", stripped)
         s = re.sub(r"^\d+[.)]\s+", "", s)
         cleaned_lines.append(s)
@@ -1816,9 +1822,11 @@ def _language_studio_architect_rules() -> str:
         "`\"Common Spanish-Speaker Traps\"`, `\"Essential Uses\"`, `\"Examples\"` o copiar nombres literales de archivos PDF/MD.\n"
         "  * En cada nodo `theory`: escribe un `story_script` bilingue completo en espanol claro y conversado (2 a 3 parrafos "
         "fluidos sin listas sueltas) con las **reglas gramaticales y de vocabulario clave en `**negrita**`**, estructuras "
-        "**afirmativa, negativa e interrogativa**, **trampas tipicas de hispanohablantes** (L1-ES) y ejemplos concretos en "
-        "ingles (en un bloque ```en ... ``` y/o entre comillas con traduccion breve). Incluye **2 a 3 `eval_prompts`** "
-        "estrictamente enfocados en esa unidad.\n"
+        "**afirmativa, negativa e interrogativa**, **trampas tipicas de hispanohablantes** (L1-ES), **1 tabla Markdown "
+        "visual compacta** (3-5 columnas, 3-6 filas, ej. `| Pronombre | Afirmativo | Negativo | Pregunta |`, "
+        "`| Cuantificador | Tipo | Uso | Ejemplo |` o `| Forma | Uso | Ejemplo | Trampa ES->EN |`) en vez de amontonar "
+        "conjugaciones entre parentesis, y ejemplos concretos en ingles (en un bloque ```en ... ```). Incluye **2 a 3 "
+        "`eval_prompts`** estrictamente enfocados en esa unidad.\n"
         "- ARQUITECTURA DE LAS RAICES (`branch: \"practice\"`) EN TALLERES INTEGRADOS + SIMULADOR SPEAKING:\n"
         "  * PROHIBIDO repetir una clase teorica larga en `story_script`; en `practice`, `story_script` guarda UNICAMENTE "
         "un **briefing corto y accionable de 2 a 4 lineas** (objetivo del taller, situacion comunicativa y que unidades "

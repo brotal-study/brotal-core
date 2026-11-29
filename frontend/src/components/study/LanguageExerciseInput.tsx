@@ -6,7 +6,6 @@ import {
   Headphones,
   Info,
   Lightbulb,
-  Loader2,
   RotateCcw,
   Square,
   Undo2,
@@ -18,6 +17,7 @@ import {
   type EvalPrompt,
   type TtsAccent,
 } from '../../api/study'
+import { ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
 export interface LanguageExerciseInputProps {
   prompt: EvalPrompt
@@ -972,6 +972,11 @@ function DictationExercise({
   const [loadingRate, setLoadingRate] = useState<number | null>(null)
   const [playingRate, setPlayingRate] = useState<number | null>(null)
   const [ttsError, setTtsError] = useState<string | null>(null)
+  const audioLoadProgress = useTimedProgress(
+    loadingRate !== null,
+    [{ atPct: 0, label: 'Generando audio...' }],
+    2800,
+  )
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const blobUrlRef = useRef<string | null>(null)
@@ -1044,8 +1049,6 @@ function DictationExercise({
     }
   }
 
-  const isBusyOrPlaying = loadingRate !== null || playingRate !== null
-
   return (
     <div className="flex flex-col gap-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-200 bg-indigo-50/60 px-3 py-2.5 dark:border-indigo-800/70 dark:bg-indigo-950/35">
@@ -1059,21 +1062,21 @@ function DictationExercise({
         </div>
 
         {audioText && (
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => void playAtRate(1.0)}
-              className="inline-flex items-center gap-1.5 rounded border border-indigo-300 bg-white px-2.5 py-1 text-xs font-semibold text-indigo-900 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/80"
+              className="inline-flex min-w-[122px] items-center justify-center gap-1.5 rounded border border-indigo-300 bg-white px-2.5 py-1 text-xs font-semibold text-indigo-900 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/80"
             >
               {loadingRate === 1.0 ? (
-                <Loader2 size={12} className="animate-spin" />
+                <ProgressRing pct={audioLoadProgress.pct} size={12} />
               ) : playingRate === 1.0 ? (
                 <Square size={11} />
               ) : (
                 <Volume2 size={12} />
               )}
               {loadingRate === 1.0
-                ? 'Cargando...'
+                ? `Audio ${audioLoadProgress.pct}%`
                 : playingRate === 1.0
                   ? 'Detener (1.0x)'
                   : 'Escuchar (1.0x)'}
@@ -1082,32 +1085,21 @@ function DictationExercise({
             <button
               type="button"
               onClick={() => void playAtRate(0.8)}
-              className="inline-flex items-center gap-1.5 rounded border border-teal-300 bg-white px-2.5 py-1 text-xs font-semibold text-teal-900 hover:bg-teal-100 dark:border-teal-700 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/80"
+              className="inline-flex min-w-[110px] items-center justify-center gap-1.5 rounded border border-teal-300 bg-white px-2.5 py-1 text-xs font-semibold text-teal-900 hover:bg-teal-100 dark:border-teal-700 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/80"
             >
               {loadingRate === 0.8 ? (
-                <Loader2 size={12} className="animate-spin" />
+                <ProgressRing pct={audioLoadProgress.pct} size={12} />
               ) : playingRate === 0.8 ? (
                 <Square size={11} />
               ) : (
                 <Volume2 size={12} />
               )}
               {loadingRate === 0.8
-                ? 'Cargando...'
+                ? `Audio ${audioLoadProgress.pct}%`
                 : playingRate === 0.8
                   ? 'Detener (0.8x)'
                   : 'Lento (0.8x)'}
             </button>
-
-            {isBusyOrPlaying && (
-              <button
-                type="button"
-                onClick={stopAudio}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <Square size={11} />
-                Detener
-              </button>
-            )}
           </div>
         )}
       </div>

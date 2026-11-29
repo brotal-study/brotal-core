@@ -702,21 +702,26 @@ export default function ExamRouteModal({
                   className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
                 >
                   {generating ? (
-                    <ProgressRing pct={routeProgress.pct} size={14} />
+                    <RefreshCw size={14} className="animate-spin" />
                   ) : route ? (
                     <RefreshCw size={14} />
                   ) : (
                     <Sparkles size={14} />
                   )}
                   {generating
-                    ? `Construyendo ruta ${routeProgress.pct}%`
+                    ? 'Construyendo ruta...'
                     : route
                       ? 'Regenerar ruta con IA'
                       : 'Generar ruta de examen'}
                 </button>
               </div>
               {generating && (
-                <ProgressBar pct={routeProgress.pct} label={routeProgress.label} compact />
+                <ProgressBar
+                  pct={routeProgress.pct}
+                  label={routeProgress.label}
+                  elapsedSec={routeProgress.elapsedSec}
+                  compact
+                />
               )}
             </form>
           )}

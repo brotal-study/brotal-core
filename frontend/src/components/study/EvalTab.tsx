@@ -61,7 +61,7 @@ import type { QuestionStyle } from '../../api/curriculum'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
 import MarkdownView from '../common/MarkdownView'
-import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
+import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 import CodeChallengeInput, {
   getLanguageExtension,
   isInteractiveLanguageChallenge,
@@ -103,16 +103,33 @@ type Phase = 'answering' | 'self_review' | 'result'
 // Ultimo orden mostrado por nodo: el siguiente intento nunca repite la misma secuencia.
 const lastOrder = new Map<string, string>()
 
+function dedupeEvalPrompts(prompts: EvalPrompt[]): EvalPrompt[] {
+  const seen = new Set<string>()
+  return prompts.map((p, idx) => {
+    const base = (p.id || `q${idx + 1}`).trim()
+    if (!seen.has(base)) {
+      seen.add(base)
+      return p
+    }
+    let suffix = idx + 1
+    while (seen.has(`q${suffix}`)) suffix += 1
+    const uniqueId = `q${suffix}`
+    seen.add(uniqueId)
+    return { ...p, id: uniqueId }
+  })
+}
+
 function shuffled(nodeId: string, prompts: EvalPrompt[]): EvalPrompt[] {
+  const uniquePrompts = dedupeEvalPrompts(prompts)
   const key = (l: EvalPrompt[]) => l.map((p) => p.id).join(',')
-  let out = prompts
+  let out = uniquePrompts
   for (let tries = 0; tries < 20; tries++) {
-    out = [...prompts]
+    out = [...uniquePrompts]
     for (let i = out.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1))
       ;[out[i], out[j]] = [out[j], out[i]]
     }
-    if (prompts.length < 2 || key(out) !== lastOrder.get(nodeId)) break
+    if (uniquePrompts.length < 2 || key(out) !== lastOrder.get(nodeId)) break
   }
   lastOrder.set(nodeId, key(out))
   return out
@@ -387,7 +404,7 @@ export default function EvalTab({
   const setQuestionStyle = useStudyStore((s) => s.setQuestionStyle)
   const [order, setOrder] = useState(() => shuffled(node.id, node.eval_prompts))
   const [answers, setAnswers] = useState<Record<string, string>>(() =>
-    buildInitialAnswers(node.eval_prompts),
+    buildInitialAnswers(dedupeEvalPrompts(node.eval_prompts)),
   )
   const [phase, setPhase] = useState<Phase>('answering')
   const [covered, setCovered] = useState<Set<string>>(new Set())
@@ -603,7 +620,11 @@ export default function EvalTab({
       )}
 
       {regeneratingQuestions && (
-        <ProgressBar pct={regenProgress.pct} label={regenProgress.label} />
+        <ProgressBar
+          pct={regenProgress.pct}
+          label={regenProgress.label}
+          elapsedSec={regenProgress.elapsedSec}
+        />
       )}
 
       {phase === 'answering' && (
@@ -684,7 +705,11 @@ export default function EvalTab({
           ))}
 
           {busy && (
-            <ProgressBar pct={evalProgress.pct} label={evalProgress.label} />
+            <ProgressBar
+              pct={evalProgress.pct}
+              label={evalProgress.label}
+              elapsedSec={evalProgress.elapsedSec}
+            />
           )}
 
           <div className="flex flex-wrap items-center gap-2">
@@ -694,8 +719,8 @@ export default function EvalTab({
               onClick={evaluateWithAi}
               className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
             >
-              {busy ? <ProgressRing pct={evalProgress.pct} size={15} /> : <Cpu size={15} />}
-              {busy ? `Evaluando ${evalProgress.pct}%` : 'Evaluar con Tutor IA (7/10)'}
+              <Cpu size={15} />
+              {busy ? 'Evaluando...' : 'Evaluar con Tutor IA (7/10)'}
             </button>
             <button
               type="button"
