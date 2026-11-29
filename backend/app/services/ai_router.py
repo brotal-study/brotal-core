@@ -2525,6 +2525,17 @@ def _alternate_starter_code(
     return pool[0]
 
 
+def _difficulty_target_bounds(difficulty_level: int, *, is_practice: bool) -> tuple[int, int]:
+    if is_practice:
+        return (6, 8)
+    lvl = max(0, min(3, int(difficulty_level or 0)))
+    if lvl == 0:
+        return (2, 3)
+    if lvl == 1:
+        return (3, 4)
+    return (4, 5)
+
+
 def regenerate_questions_with_ai(
     *,
     course_title: str,
@@ -2537,9 +2548,12 @@ def regenerate_questions_with_ai(
     question_style: str = "direct",
     engine_type: str = "concept_tree",
     branch: str = "theory",
+    difficulty_level: int = 0,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Redacta preguntas nuevas y distintas evaluando los rubric_points segun question_style y branch."""
+    """Redacta preguntas nuevas y distintas evaluando los rubric_points segun question_style, branch y difficulty_level."""
     is_practice = str(branch or "theory").strip().lower() == "practice"
+    diff_lvl = max(0, min(3, int(difficulty_level or 0)))
+    target_min, target_max = _difficulty_target_bounds(diff_lvl, is_practice=is_practice)
     metaphor_hint = world_metaphor or f"Taller practico de {course_title}"
     q_rule = question_style_instruction(question_style, metaphor_hint)
     source_prompts = eval_prompts or [
@@ -2576,11 +2590,22 @@ def regenerate_questions_with_ai(
 
     code_lab_regen_rule = ""
     if is_language_studio:
+        if diff_lvl == 1:
+            lang_priority = (
+                "   - NIVEL 1/3 (Aplicado): prioriza `find_error`, `dictation` y `translate` con menos pistas y contextos distintos.\n"
+            )
+        elif diff_lvl >= 2:
+            lang_priority = (
+                "   - NIVEL 2/3+ (Examen sin red): prioriza `dictation`, `translate`, `speaking_prompt` y `find_error` con trampas L1-ES y produccion libre.\n"
+            )
+        else:
+            lang_priority = ""
         code_lab_regen_rule = (
             "\n5. MODO `language_studio` ACTIVO (Ingles universitario, `\"language\": \"en\"`, `\"starter_code\": null`): "
             "Mezcla retos de produccion a ciegas con interferencia real espanol->ingles combinando los 4 tipos interactivos "
             "(`\"word_order\"`, `\"categorize\"`, `\"find_error\"`, `\"dictation\"`) con `\"fill_blank\"`, `\"translate\"` y "
             "`\"speaking_prompt\"`.\n"
+            f"{lang_priority}"
             "   - Para los 4 tipos interactivos DEBES incluir `\"interaction_data\"` valido:\n"
             "     * `word_order`: `{\"tiles\": [>=4 bloques de la oracion valida], \"distractors\": [1-2 distractores L1-ES como do/does, is/are, much/many], \"hint_es\": \"...\"}`\n"
             "     * `categorize`: `{\"categories\": [>=2 categorias], \"items\": [>=4 bloques], \"expected_map\": {\"item\": \"categoria\"}}`\n"
@@ -2604,26 +2629,80 @@ def regenerate_questions_with_ai(
             "o clase que debe construir.\n"
         )
 
-    practice_regen_rule = (
-        "\n6. MODO TALLER / SIMULACRO (`branch: \"practice\"`): Genera ENTRE 6 Y 8 EJERCICIOS VARIADOS E INTEGRADORES "
-        "(ids `q1`..`q8`) mezclando distintos tipos de reto y combinando los conceptos evaluados, en lugar de solo 2 o 3 preguntas.\n"
-        if is_practice
-        else ""
-    )
+    if is_practice:
+        difficulty_regen_rule = (
+            f"\n6. MODO TALLER / SIMULACRO (`branch: \"practice\"`, nivel {diff_lvl}/3): Genera ENTRE 6 Y 8 EJERCICIOS VARIADOS E INTEGRADORES "
+            "(ids `q1`..`q8`) mezclando distintos tipos de reto y elevando la exigencia para nivel "
+            f"{diff_lvl}/3 (menos pistas, casos borde y combinaciones reales).\n"
+        )
+    elif diff_lvl == 0:
+        difficulty_regen_rule = (
+            "\n6. ESCALERA DE MAESTRIA — NIVEL 0/3 (Base): Genera entre 2 y 3 preguntas claras de comprension directa.\n"
+        )
+    elif diff_lvl == 1:
+        difficulty_regen_rule = (
+            "\n6. ESCALERA DE MAESTRIA — NIVEL 1/3 (Aplicado): Genera entre 3 y 4 preguntas NUEVAS aplicadas "
+            "(ids `q1`..`q4`) en otros contextos/ejemplos y con menos pistas que las anteriores.\n"
+        )
+    else:
+        difficulty_regen_rule = (
+            "\n6. ESCALERA DE MAESTRIA — NIVEL 2/3+ (Examen sin red): Genera entre 4 y 5 preguntas NUEVAS exigentes "
+            "(ids `q1`..`q5`) con trampas tipicas, casos borde y produccion libre sin pistas.\n"
+        )
+
+    def _build_extra_fallback_source(n_idx: int) -> dict[str, Any]:
+        if is_language_studio:
+            if diff_lvl >= 2:
+                extra_cycle = ["dictation", "translate", "speaking_prompt", "find_error"]
+            elif diff_lvl == 1:
+                extra_cycle = ["find_error", "dictation", "translate", "speaking_prompt"]
+            else:
+                extra_cycle = ["word_order", "categorize", "find_error", "dictation", "translate", "speaking_prompt"]
+        elif is_code_lab:
+            extra_cycle = ["debug", "implement", "trace", "debug", "implement", "trace"]
+        else:
+            extra_cycle = ["concept"]
+        base_pts = [
+            str(p)
+            for sp in source_prompts
+            for p in (sp.get("rubric_points") or [])
+            if str(p).strip()
+        ] or [f"Integra los conceptos clave de {node_title}"]
+        lvl_tag = (
+            "caso limite tipo examen"
+            if diff_lvl >= 2
+            else ("contexto aplicado distinto" if diff_lvl == 1 else "caso integrador")
+        )
+        return {
+            "id": f"q{n_idx + 1}",
+            "question": "",
+            "rubric_points": [
+                base_pts[n_idx % len(base_pts)],
+                f"Aplica {node_title} en un {lvl_tag} #{n_idx + 1}",
+            ],
+            "challenge_type": extra_cycle[n_idx % len(extra_cycle)],
+            "language": "en" if is_language_studio else inferred_lang,
+            "starter_code": None,
+        }
 
     try:
+        expand_mode = is_practice or diff_lvl >= 1
         system_prompt = (
             "Eres el Evaluador Socratico de Brotal. Tu tarea es redactar PREGUNTAS NUEVAS Y DISTINTAS "
             + (
                 "formando una bateria integradora de 6 a 8 ejercicios practicos variados.\n"
                 if is_practice
-                else "que evaluen EXACTAMENTE los mismos `rubric_points` de cada pregunta original.\n"
+                else (
+                    f"formando una bateria de {target_min} a {target_max} preguntas NUEVAS y mas exigentes (nivel {diff_lvl}/3).\n"
+                    if diff_lvl >= 1
+                    else "que evaluen EXACTAMENTE los mismos `rubric_points` de cada pregunta original.\n"
+                )
             )
             + f"{q_rule}\n"
             "REGLAS OBLIGATORIAS:\n"
             + (
-                "1. Genera entre 6 y 8 items con `id` correlativo (`q1`..`q8`), cada uno con 2 a 3 `rubric_points` verificables.\n"
-                if is_practice
+                f"1. Genera entre {target_min} y {target_max} items con `id` correlativo (`q1`..`q{target_max}`), cada uno con 2 a 3 `rubric_points` verificables.\n"
+                if expand_mode
                 else "1. Conserva los mismos `id` y los mismos `rubric_points` de cada item.\n"
             )
             + "2. Cambia por completo la formulacion de cada `question` respetando el estilo solicitado.\n"
@@ -2633,13 +2712,15 @@ def regenerate_questions_with_ai(
             '{"eval_prompts": [{"id": "q1", "question": "Nueva pregunta...", "rubric_points": ["..."], '
             '"challenge_type": "concept", "language": "text", "starter_code": null}]}'
             f"{code_lab_regen_rule}"
-            f"{practice_regen_rule}"
+            f"{difficulty_regen_rule}"
         )
         user_prompt = json.dumps(
             {
                 "course_title": course_title,
                 "engine_type": engine_type,
                 "branch": "practice" if is_practice else "theory",
+                "difficulty_level": diff_lvl,
+                "target_question_count": f"{target_min}-{target_max}",
                 "question_style": question_style,
                 "world_metaphor": metaphor_hint,
                 "node_title": node_title,
@@ -2657,7 +2738,7 @@ def regenerate_questions_with_ai(
             preferred_provider=preferred_provider,
             json_mode=True,
             temperature=0.65,
-            max_tokens=4096 if is_practice else None,
+            max_tokens=4096 if (is_practice or diff_lvl >= 2) else None,
         )
         parsed = extract_json_object(comp.text)
         raw_list = parsed.get("eval_prompts")
@@ -2668,30 +2749,37 @@ def regenerate_questions_with_ai(
             str(item.get("id")): item for item in raw_list if isinstance(item, dict)
         }
         updated: list[dict[str, Any]] = []
-        if is_practice:
+        if expand_mode:
+            max_items = 10 if is_practice else target_max
             target_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            for idx, raw_item in enumerate(raw_list[:10]):
+            for idx, raw_item in enumerate(raw_list[:max_items]):
                 if not isinstance(raw_item, dict):
                     continue
                 orig_match = source_prompts[idx] if idx < len(source_prompts) else {}
                 target_items.append((orig_match, raw_item))
+            while len(target_items) < target_min:
+                extra_orig = _build_extra_fallback_source(len(target_items))
+                target_items.append((extra_orig, {}))
         else:
             target_items = []
-            for idx, orig in enumerate(source_prompts):
+            for idx, orig in enumerate(source_prompts[:target_max]):
                 qid_lookup = str(orig.get("id") or f"q{idx+1}")
                 ai_item = items_by_id.get(qid_lookup)
                 if ai_item is None and idx < len(raw_list) and isinstance(raw_list[idx], dict):
                     ai_item = raw_list[idx]
                 target_items.append((orig, ai_item or {}))
+            while len(target_items) < target_min:
+                extra_orig = _build_extra_fallback_source(len(target_items))
+                target_items.append((extra_orig, {}))
 
         for idx, (orig, ai_item) in enumerate(target_items):
             qid = str(orig.get("id") or ai_item.get("id") or f"q{idx+1}")
-            if is_practice and orig.get("id"):
+            if expand_mode and orig.get("id"):
                 qid = str(orig["id"])
-            elif is_practice:
+            elif expand_mode:
                 qid = f"q{idx+1}"
 
-            if is_practice and ai_item.get("rubric_points"):
+            if expand_mode and ai_item.get("rubric_points"):
                 pts = [str(p).strip() for p in (ai_item.get("rubric_points") or []) if str(p).strip()]
             else:
                 pts = [str(p) for p in (orig.get("rubric_points") or [])]
@@ -2701,7 +2789,17 @@ def regenerate_questions_with_ai(
             candidate_q = str(ai_item.get("question") or "").strip()
             if not candidate_q or candidate_q == str(orig.get("question") or "").strip():
                 focus = "; ".join(pts[:2]) if pts else node_summary
-                if question_style == "scenario":
+                if diff_lvl >= 2:
+                    candidate_q = (
+                        f"Nivel examen sin red ({node_title}): resuelve un caso limite y evita errores tipicos "
+                        f"justificando con precision: {focus}."
+                    )
+                elif diff_lvl == 1:
+                    candidate_q = (
+                        f"Aplicacion en nuevo contexto ({node_title}): sin pistas, demuestra como se aplica "
+                        f"en la practica: {focus}."
+                    )
+                elif question_style == "scenario":
                     candidate_q = (
                         f"En un escenario aplicado dentro de {metaphor_hint}, ¿como utilizarias {node_title} "
                         f"para resolver un caso considerando: {focus}?"
@@ -2774,7 +2872,22 @@ def regenerate_questions_with_ai(
             )
         return (updated, comp.provider)
     except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-        if question_style == "scenario":
+        if diff_lvl >= 2:
+            templates = [
+                "Nivel examen sin red ({node}): analiza un caso borde y evita trampas tipicas demostrando que {focus}.",
+                "Produccion libre de alta exigencia en {node} ({course}): sin pistas, justifica paso a paso por que {focus}.",
+                "Caso critico en {metaphor} sobre {node}: detecta el error sutil y demuestra con rigor que {focus}.",
+                "Evaluacion final sin apuntes ({node}): contrasta alternativas y fundamenta exactamente por que {focus}.",
+                "Problema limite de {node} ({course}): explica que falla si se rompe la condicion y asegura que {focus}.",
+            ]
+        elif diff_lvl == 1:
+            templates = [
+                "Contexto aplicado distinto ({node}): sin pistas, resuelve un caso nuevo aplicando que {focus}.",
+                "Transferencia practica en {metaphor} ({node}): explica como adaptar el mecanismo para garantizar que {focus}.",
+                "Caso aplicado de {course} sobre {node}: demuestra con un ejemplo propio por que {focus}.",
+                "Verificacion intermedia ({node}): distingue el uso correcto del incorrecto asegurando que {focus}.",
+            ]
+        elif question_style == "scenario":
             templates = [
                 "En un escenario de falla en vivo dentro de {metaphor}: ¿como diagnosticarias y justificarias {node} asegurando que {focus}?",
                 "Si tuvieras que defender una decision de diseno en {metaphor} sobre {node}, ¿como conectarias en la practica que {focus}?",
@@ -2790,33 +2903,21 @@ def regenerate_questions_with_ai(
             ]
 
         fallback_sources = list(source_prompts)
-        if is_practice and len(fallback_sources) < 6:
-            extra_cycle = (
-                ["word_order", "categorize", "find_error", "dictation", "translate", "speaking_prompt"]
-                if is_language_studio
-                else (["debug", "implement", "trace", "debug", "implement", "trace"] if is_code_lab else ["concept"] * 6)
-            )
-            base_pts = [
-                str(p)
-                for sp in source_prompts
-                for p in (sp.get("rubric_points") or [])
-                if str(p).strip()
-            ] or [f"Integra los conceptos clave de {node_title}"]
-            while len(fallback_sources) < 6:
-                n_idx = len(fallback_sources)
-                fallback_sources.append(
-                    {
-                        "id": f"q{n_idx + 1}",
-                        "question": "",
-                        "rubric_points": [base_pts[n_idx % len(base_pts)], f"Aplica {node_title} en un caso integrador #{n_idx + 1}"],
-                        "challenge_type": extra_cycle[n_idx % len(extra_cycle)],
-                        "language": "en" if is_language_studio else inferred_lang,
-                        "starter_code": None,
-                    }
-                )
+        if is_practice:
+            desired_count = max(6, min(8, len(fallback_sources)))
+        elif diff_lvl == 0:
+            desired_count = max(target_min, min(target_max, len(fallback_sources)))
+        elif diff_lvl == 1:
+            desired_count = max(target_min, min(target_max, len(fallback_sources) + 1))
+        else:
+            desired_count = max(target_min, min(target_max, len(fallback_sources) + 2))
+
+        while len(fallback_sources) < desired_count:
+            fallback_sources.append(_build_extra_fallback_source(len(fallback_sources)))
+        fallback_sources = fallback_sources[:desired_count]
 
         updated_fallback: list[dict[str, Any]] = []
-        for idx, orig in enumerate(fallback_sources[:10] if is_practice else fallback_sources):
+        for idx, orig in enumerate(fallback_sources):
             qid = str(orig.get("id") or f"q{idx+1}")
             pts = [str(p) for p in (orig.get("rubric_points") or [])]
             prev_q = str(orig.get("question") or "").strip()
@@ -3016,12 +3117,87 @@ def _topological_sort_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]
     return sorted(nodes, key=lambda n: (depth_memo.get(str(n["id"]), 0), idx_map.get(str(n["id"]), 0)))
 
 
+_BILINGUAL_TOPIC_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("food", "foods", "comida", "comidas", "alimento", "alimentos", "bebida", "bebidas", "drink", "drinks", "restaurant", "restaurante", "menu"),
+    ("restaurant", "restaurante", "cafe", "cafeteria", "waiter", "mesero", "ordering", "ordenar", "pedir"),
+    ("furniture", "mueble", "muebles", "mobiliario", "casa", "house", "home", "hogar", "room", "rooms", "habitacion", "cuarto", "departamento", "apartment"),
+    ("jobs", "job", "trabajo", "trabajos", "profesion", "profesiones", "ocupacion", "ocupaciones", "profession", "professions", "occupation", "occupations", "work", "career", "empleo"),
+    ("study", "studies", "estudio", "estudios", "estudiar", "habitos", "habits", "habit", "habito", "universidad", "university", "clases", "classes", "homework", "tarea"),
+    ("places", "place", "lugar", "lugares", "ciudad", "city", "town", "directions", "direcciones", "ubicacion", "location", "building", "edificio"),
+    ("technology", "tech", "tecnologia", "computador", "computadora", "computer", "devices", "dispositivos", "internet", "software", "digital"),
+    ("travel", "viaje", "viajes", "viajar", "turismo", "tourism", "airport", "aeropuerto", "hotel", "vacation", "vacaciones", "transport", "transporte"),
+    ("health", "salud", "medico", "doctor", "hospital", "illness", "enfermedad", "body", "cuerpo", "bienestar", "wellness"),
+    ("family", "familia", "parientes", "relatives", "parents", "padres", "siblings", "hermanos", "children", "hijos"),
+    ("shopping", "compras", "comprar", "shop", "store", "tienda", "tiendas", "clothes", "ropa", "prices", "precios", "money", "dinero"),
+    ("weather", "clima", "estaciones", "seasons", "rain", "lluvia", "temperature", "temperatura", "forecast"),
+    ("sports", "sport", "deporte", "deportes", "exercise", "ejercicio", "hobbies", "hobby", "pasatiempos", "free", "libre"),
+    ("daily", "routine", "rutina", "diaria", "diario", "schedule", "horario", "horarios", "everyday", "cotidiano"),
+    ("time", "hora", "horas", "clock", "reloj", "date", "dates", "fecha", "fechas", "calendar", "calendario"),
+    ("countable", "uncountable", "contable", "contables", "incontable", "incontables", "quantifiers", "cuantificadores", "some", "any", "much", "many"),
+    ("present", "presente", "simple", "continuous", "continuo", "progresivo", "progressive", "past", "pasado", "future", "futuro"),
+    ("comparatives", "comparative", "comparativo", "comparativos", "superlatives", "superlative", "superlativo", "superlativos"),
+    ("prepositions", "preposition", "preposicion", "preposiciones", "adjectives", "adjetivos", "verbs", "verbos", "pronouns", "pronombres"),
+)
+
+_BILINGUAL_SYNONYM_MAP: dict[str, set[str]] = {}
+for _grp in _BILINGUAL_TOPIC_GROUPS:
+    _gset = set(_grp)
+    for _term in _grp:
+        _BILINGUAL_SYNONYM_MAP.setdefault(_term, set()).update(_gset)
+
+_TOPIC_STOP_WORDS = {
+    "the", "and", "for", "with", "from", "about", "into", "unit", "module", "chapter", "topic",
+    "los", "las", "del", "con", "para", "sobre", "unidad", "modulo", "tema", "temas", "capitulo",
+}
+
+
+def _topic_corpus_from_nodes(nodes: list[dict[str, Any]]) -> str:
+    raw = " ".join(
+        f"{n.get('title', '')} {n.get('summary', '')} {n.get('block', '')} {str(n.get('story_script') or '')[:1500]}"
+        for n in nodes
+    )
+    return _strip_accents_lower(raw)
+
+
+def _is_topic_covered_in_corpus(topic: str, corpus: str) -> bool:
+    norm_line = _strip_accents_lower(topic)
+    tokens = [
+        t for t in re.findall(r"[a-z0-9]{3,}", norm_line)
+        if t not in _TOPIC_STOP_WORDS
+    ]
+    if not tokens:
+        return True
+
+    matched = 0
+    for tok in tokens:
+        candidates = {tok}
+        lookup_forms = [tok]
+        if tok.endswith("es") and len(tok) > 4:
+            lookup_forms.append(tok[:-2])
+        if tok.endswith("s") and len(tok) > 3:
+            lookup_forms.append(tok[:-1])
+        for form in lookup_forms:
+            if form in _BILINGUAL_SYNONYM_MAP:
+                candidates.update(_BILINGUAL_SYNONYM_MAP[form])
+
+        hit = False
+        for cand in candidates:
+            if re.search(rf"\b{re.escape(cand)}\b", corpus):
+                hit = True
+                break
+            if len(cand) >= 5 and re.search(rf"\b{re.escape(cand[:5])}", corpus):
+                hit = True
+                break
+        if hit:
+            matched += 1
+
+    return (matched / len(tokens)) >= 0.4
+
+
 def _detect_uncovered_topics(exam_topics: str, nodes: list[dict[str, Any]]) -> list[str]:
     if not exam_topics.strip():
         return []
-    corpus = " ".join(
-        f"{n.get('title', '')} {n.get('summary', '')} {n.get('block', '')}" for n in nodes
-    ).lower()
+    corpus = _topic_corpus_from_nodes(nodes)
     raw_lines = [
         line.strip(" -•*\t.:")
         for line in re.split(r"[\n;]+", exam_topics)
@@ -3032,7 +3208,6 @@ def _detect_uncovered_topics(exam_topics: str, nodes: list[dict[str, Any]]) -> l
         "vocabulary",
         "vocabulario",
         "gramatica",
-        "gramática",
         "temario",
         "contenidos",
         "contents",
@@ -3042,23 +3217,58 @@ def _detect_uncovered_topics(exam_topics: str, nodes: list[dict[str, Any]]) -> l
     }
     uncovered: list[str] = []
     for line in raw_lines:
-        low = line.lower()
+        low = _strip_accents_lower(line)
         if len(line) < 3 or low in ignore_headers:
             continue
         if any(skip in low for skip in ("clave ", "sala:", "date:", "list of students", "final exam")):
             continue
-        tokens = [t for t in re.findall(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ0-9]{3,}", low)]
-        if not tokens:
-            continue
-        matched = sum(1 for t in tokens if t in corpus or t[:4] in corpus)
-        if matched / len(tokens) < 0.4:
+        if not _is_topic_covered_in_corpus(line, corpus):
             uncovered.append(line)
     return uncovered[:12]
+
+
+def _is_weak_node(node: dict[str, Any] | None) -> bool:
+    if not node:
+        return False
+    fails = int(node.get("consecutive_fails") or 0)
+    best = float(node.get("best_score") or 0.0)
+    last = node.get("last_score")
+    lvl = int(node.get("mastery_level") or 0)
+    if fails >= 1:
+        return True
+    if last is not None and float(last) < 7.0:
+        return True
+    return lvl >= 1 and 0.0 < best < 7.0
+
+
+def _clamp_step_minutes(
+    raw_minutes: int,
+    *,
+    branch: str,
+    action: str,
+    matched_node: dict[str, Any] | None,
+) -> int:
+    """Clamping determinista anti-inflado para tiempos realistas en la ruta de examen."""
+    is_practice = branch == "practice" or action == "practice_exam"
+    weak = _is_weak_node(matched_node)
+    mastery = int(matched_node.get("mastery_level") or 0) if matched_node else 0
+    is_review = (not is_practice) and (
+        action == "spaced_review"
+        or branch == "review"
+        or (matched_node is not None and mastery >= 1 and not weak)
+    )
+    if is_practice:
+        return max(10, min(35, raw_minutes))
+    if is_review and not weak:
+        return max(5, min(15, raw_minutes))
+    # Teoria nueva (0/3) o refuerzo por bajo rendimiento
+    return max(8, min(25, raw_minutes))
 
 
 def _build_fallback_exam_route(
     *,
     course_title: str,
+    engine_type: str = "concept_tree",
     nodes: list[dict[str, Any]],
     exam_dt: date,
     today: date,
@@ -3066,6 +3276,7 @@ def _build_fallback_exam_route(
     hours_per_day: float,
     goal: str,
     exam_topics: str,
+    extra_round: bool = False,
 ) -> dict[str, Any]:
     recommended_mode = "urgency" if days_left <= 10 else "semester"
     study_days = 1 if days_left == 0 else min(max(1, days_left), 10)
@@ -3077,39 +3288,99 @@ def _build_fallback_exam_route(
     pending_theory = [n for n in theory_nodes if int(n.get("mastery_level") or 0) < 3]
     pending_practice = [n for n in practice_nodes if int(n.get("mastery_level") or 0) < 3]
 
-    # Construir cola ordenada: teoría pendiente (0/3 primero), luego repaso 2/3-3/3, luego práctica/simulacro
     queue: list[dict[str, Any]] = []
-    for n in pending_theory:
-        lvl = int(n.get("mastery_level") or 0)
-        queue.append(
-            {
-                "node_id": str(n["id"]),
-                "node_title": str(n["title"]),
-                "branch": "theory",
-                "action": "study_and_eval" if lvl == 0 else "spaced_review",
-                "target_mastery": min(3, lvl + 1),
-                "estimated_minutes": 40 if lvl == 0 else 25,
-                "reason": (
-                    "Base obligatoria pendiente (0/3): entiende la historia y logra >= 7/10 a ciegas."
-                    if lvl == 0
-                    else f"Consolidación espaciada desde {lvl}/3 hacia {min(3, lvl + 1)}/3."
-                ),
-            }
+    if extra_round:
+        # Ronda extra del día: priorizar talleres prácticos, simulacros y pulido de nodos < 3/3 o con menor best_score
+        for n in practice_nodes:
+            lvl = int(n.get("mastery_level") or 0)
+            est = _clamp_step_minutes(25, branch="practice", action="practice_exam", matched_node=n)
+            queue.append(
+                {
+                    "node_id": str(n["id"]),
+                    "node_title": str(n["title"]),
+                    "branch": "practice",
+                    "action": "practice_exam",
+                    "target_mastery": min(3, max(1, lvl + 1)),
+                    "estimated_minutes": est,
+                    "reason": "Ronda extra: taller práctico / simulacro sin apuntes para afianzar velocidad y precisión.",
+                }
+            )
+        polish_candidates = sorted(
+            [n for n in theory_nodes if int(n.get("mastery_level") or 0) < 3] or theory_nodes,
+            key=lambda n: (
+                0 if _is_weak_node(n) else 1,
+                int(n.get("mastery_level") or 0),
+                float(n.get("best_score") or 0.0),
+            ),
         )
+        for n in polish_candidates:
+            lvl = int(n.get("mastery_level") or 0)
+            weak = _is_weak_node(n)
+            action = "study_and_eval" if (lvl == 0 or weak) else "spaced_review"
+            raw_min = 20 if weak else (18 if lvl == 0 else 10)
+            est = _clamp_step_minutes(raw_min, branch="theory", action=action, matched_node=n)
+            queue.append(
+                {
+                    "node_id": str(n["id"]),
+                    "node_title": str(n["title"]),
+                    "branch": "theory",
+                    "action": action,
+                    "target_mastery": min(3, lvl + 1),
+                    "estimated_minutes": est,
+                    "reason": (
+                        "Ronda extra: refuerzo dirigido por bajo rendimiento reciente."
+                        if weak
+                        else f"Ronda extra: pulido rápido de {lvl}/3 hacia {min(3, lvl + 1)}/3."
+                    ),
+                }
+            )
+    else:
+        # Construir cola ordenada: teoría pendiente (0/3 y débiles primero), luego repaso 2/3-3/3, luego práctica/simulacro
+        for n in pending_theory:
+            lvl = int(n.get("mastery_level") or 0)
+            weak = _is_weak_node(n)
+            action = "study_and_eval" if lvl == 0 else "spaced_review"
+            if weak:
+                raw_min = 20
+            elif lvl == 0:
+                raw_min = 20 if engine_type == "code_lab" else 15
+            else:
+                raw_min = 10
+            est = _clamp_step_minutes(raw_min, branch="theory", action=action, matched_node=n)
+            queue.append(
+                {
+                    "node_id": str(n["id"]),
+                    "node_title": str(n["title"]),
+                    "branch": "theory",
+                    "action": action,
+                    "target_mastery": min(3, lvl + 1),
+                    "estimated_minutes": est,
+                    "reason": (
+                        "Refuerzo prioritario por fallos o nota baja reciente."
+                        if weak
+                        else (
+                            "Base obligatoria pendiente (0/3): entiende la historia y logra >= 7/10 a ciegas."
+                            if lvl == 0
+                            else f"Repaso espaciado ágil desde {lvl}/3 hacia {min(3, lvl + 1)}/3."
+                        )
+                    ),
+                }
+            )
 
-    for n in pending_practice:
-        lvl = int(n.get("mastery_level") or 0)
-        queue.append(
-            {
-                "node_id": str(n["id"]),
-                "node_title": str(n["title"]),
-                "branch": "practice",
-                "action": "practice_exam",
-                "target_mastery": min(3, max(1, lvl + 1)),
-                "estimated_minutes": 45,
-                "reason": "Simulacro práctico/examen para validar aplicación sin apuntes.",
-            }
-        )
+        for n in pending_practice:
+            lvl = int(n.get("mastery_level") or 0)
+            est = _clamp_step_minutes(25, branch="practice", action="practice_exam", matched_node=n)
+            queue.append(
+                {
+                    "node_id": str(n["id"]),
+                    "node_title": str(n["title"]),
+                    "branch": "practice",
+                    "action": "practice_exam",
+                    "target_mastery": min(3, max(1, lvl + 1)),
+                    "estimated_minutes": est,
+                    "reason": "Simulacro práctico/examen para validar aplicación sin apuntes.",
+                }
+            )
 
     # Si ya está casi todo en 3/3 o hay días extra, agregar ronda de repaso de los de menor best_score
     if len(queue) < study_days * 2 and nodes:
@@ -3118,6 +3389,7 @@ def _build_fallback_exam_route(
             key=lambda n: (int(n.get("mastery_level") or 0), float(n.get("best_score") or 0.0)),
         )[: max(3, study_days)]
         for n in weakest:
+            est = _clamp_step_minutes(10, branch=str(n.get("branch") or "theory"), action="spaced_review", matched_node=n)
             queue.append(
                 {
                     "node_id": str(n["id"]),
@@ -3125,8 +3397,8 @@ def _build_fallback_exam_route(
                     "branch": str(n.get("branch") or "theory"),
                     "action": "spaced_review",
                     "target_mastery": 3,
-                    "estimated_minutes": 25,
-                    "reason": "Repaso de consolidación en orden mezclado para fijar retención antes del examen.",
+                    "estimated_minutes": est,
+                    "reason": "Repaso ágil de consolidación en orden mezclado para fijar retención antes del examen.",
                 }
             )
 
@@ -3145,8 +3417,13 @@ def _build_fallback_exam_route(
             {
                 "day_label": _format_day_label_es(0, d0, 1, exam_dt),
                 "date": d0.isoformat(),
-                "focus": "Bloque intensivo de máxima prioridad y simulacro final",
+                "focus": (
+                    "Ronda extra: talleres prácticos y pulido de nodos pendientes"
+                    if extra_round
+                    else "Bloque intensivo de máxima prioridad y simulacro final"
+                ),
                 "steps": selected_steps,
+                "total_minutes": sum(int(s["estimated_minutes"]) for s in selected_steps),
             }
         )
     else:
@@ -3170,6 +3447,12 @@ def _build_fallback_exam_route(
         for day_idx in range(study_days):
             if not buckets[day_idx] and nodes:
                 ref = nodes[day_idx % len(nodes)]
+                est = _clamp_step_minutes(
+                    10,
+                    branch=str(ref.get("branch") or "theory"),
+                    action="spaced_review",
+                    matched_node=ref,
+                )
                 buckets[day_idx].append(
                     {
                         "node_id": str(ref["id"]),
@@ -3177,7 +3460,7 @@ def _build_fallback_exam_route(
                         "branch": str(ref.get("branch") or "theory"),
                         "action": "spaced_review",
                         "target_mastery": 3,
-                        "estimated_minutes": 30,
+                        "estimated_minutes": est,
                         "reason": "Repaso espaciado y verificación a ciegas con nuevas preguntas.",
                     }
                 )
@@ -3185,7 +3468,9 @@ def _build_fallback_exam_route(
         for day_idx in range(study_days):
             cur_date = today + timedelta(days=day_idx)
             steps = buckets[day_idx][:6]
-            if day_idx == study_days - 1:
+            if extra_round and day_idx == 0:
+                focus = "Ronda extra de hoy: talleres prácticos, simulacros y pulido de nodos < 3/3"
+            elif day_idx == study_days - 1:
                 focus = "Simulacros prácticos y repaso final sin apuntes"
             elif day_idx == 0:
                 focus = "Bases fundamentales y primeros nodos en 1/3"
@@ -3197,15 +3482,21 @@ def _build_fallback_exam_route(
                     "date": cur_date.isoformat(),
                     "focus": focus,
                     "steps": steps,
+                    "total_minutes": sum(int(s["estimated_minutes"]) for s in steps),
                 }
             )
 
     goal_note = f" Objetivo declarado: {goal.strip()}." if goal.strip() else ""
+    extra_note = (
+        " Modo ronda extra activo: prioriza simulacros prácticos y pulido de nodos aún < 3/3."
+        if extra_round
+        else ""
+    )
     summary = (
         f"Plan de {study_days} {'día' if study_days == 1 else 'días'} para {course_title} "
         f"(faltan {days_left} {'día' if days_left == 1 else 'días'}, ~{hours_per_day:g} h/día). "
-        f"Prioriza cerrar nodos base 0/3 en orden de prerrequisitos, consolidar 2/3–3/3 en bloques separados "
-        f"y rematar con simulacros prácticos.{goal_note}"
+        f"Prioriza cerrar nodos base 0/3 en orden de prerrequisitos, consolidar 2/3–3/3 en bloques ágiles "
+        f"y rematar con simulacros prácticos.{extra_note}{goal_note}"
     )
     return {
         "strategy_summary": summary,
@@ -3226,6 +3517,7 @@ def generate_exam_route_with_ai(
     exam_topics: str = "",
     preferred_provider: str = "auto",
     today: date | None = None,
+    extra_round: bool = False,
 ) -> tuple[dict[str, Any], date, int, str]:
     """Genera una ruta realista día a día para preparar un examen sobre el árbol del ramo."""
     today_dt = today or date.today()
@@ -3245,6 +3537,8 @@ def generate_exam_route_with_ai(
             "parent_ids": list(n.get("parent_ids") or []),
             "mastery_level": int(n.get("mastery_level") or 0),
             "best_score": float(n.get("best_score") or 0.0),
+            "last_score": float(n["last_score"]) if n.get("last_score") is not None else None,
+            "consecutive_fails": int(n.get("consecutive_fails") or 0),
             "summary": str(n.get("summary") or "")[:180],
         }
         for n in _topological_sort_nodes(nodes)
@@ -3259,6 +3553,13 @@ def generate_exam_route_with_ai(
         for idx in range(study_days)
     ]
 
+    extra_round_rule = (
+        "\n- MODO RONDA EXTRA ACTIVO (`extra_round: true`): El estudiante ya completó su bloque base y quiere seguir puliendo hoy. "
+        "Prioriza talleres prácticos (`practice`), simulacros orales/integradores y pulido de nodos aún `< 3/3` o con menor `best_score`."
+        if extra_round
+        else ""
+    )
+
     try:
         system_prompt = (
             "Eres un estratega académico de Brotal (método 5R + sistema 7/10 y retención espaciada 0/3 -> 3/3).\n"
@@ -3267,14 +3568,21 @@ def generate_exam_route_with_ai(
             "- Responde SOLO JSON válido con claves: strategy_summary (string conciso 2-3 oraciones en español), "
             "recommended_cooldown_mode ('urgency' si faltan <= 10 días, si no 'semester'), "
             "days (lista de objetos {day_label, date, focus, steps}), "
-            "uncovered_topics (lista de strings con temas del temario del examen que NO estén cubiertos por los nodos actuales; lista vacía si no se dio temario o todo está cubierto).\n"
+            "uncovered_topics (lista de strings con temas del temario del examen que NO estén cubiertos por los nodos actuales; "
+            "compara semánticamente ES/EN — ej. 'Food' SÍ está cubierto por 'Comida y Restaurante'; lista vacía si todo está cubierto).\n"
             "- Cada step debe tener: node_id (DEBE existir en nodes o null solo si es práctica externa puntual), "
             "node_title, branch ('theory'|'practice'|'review'), "
             "action ('study_and_eval' | 'spaced_review' | 'practice_exam' | 'custom'), "
-            "target_mastery (1, 2 o 3), estimated_minutes (15 a 90), reason (1 línea concreta de por qué ahora).\n"
+            "target_mastery (1, 2 o 3), estimated_minutes, reason (1 línea concreta de por qué ahora).\n"
+            "- TIEMPOS REALISTAS ANTI-INFLADO (OBLIGATORIO, según rendimiento real de cada nodo):\n"
+            "  * Teoría nueva (`mastery_level == 0`): 12–20 min (15–25 min si `engine_type == 'code_lab'`).\n"
+            "  * Repaso espaciado (`mastery_level` 1 o 2 con buena nota): 8–12 min (PROHIBIDO inflar a 45–60 min).\n"
+            "  * Refuerzo por bajo rendimiento (`best_score < 7`, `last_score < 7` o `consecutive_fails >= 1`): 18–25 min.\n"
+            "  * Taller práctico (`branch == 'practice'`): 20–30 min.\n"
             "- Respeta los prerrequisitos (parent_ids) y prioriza nodos en 0/3 y 1/3 antes de repetir nodos ya en 3/3.\n"
             "- Programa repasos espaciados en días posteriores para subir nodos críticos de 1/3 -> 2/3 -> 3/3, y deja los nodos 'practice' (simulacros) para la recta final.\n"
             "- Respeta las horas/día disponibles (~hours_per_day * 60 minutos por día) y usa EXACTAMENTE los day_slots entregados."
+            f"{extra_round_rule}"
         )
         user_payload = {
             "course_title": course_title,
@@ -3285,6 +3593,7 @@ def generate_exam_route_with_ai(
             "hours_per_day": hours_per_day,
             "goal": goal.strip(),
             "exam_topics": exam_topics.strip()[:3000],
+            "extra_round": extra_round,
             "day_slots": day_slots,
             "nodes": compact_nodes,
         }
@@ -3341,9 +3650,15 @@ def generate_exam_route_with_ai(
                     except (TypeError, ValueError):
                         t_mastery = 1
                     try:
-                        est_min = max(10, min(180, int(st.get("estimated_minutes") or 35)))
+                        raw_est = int(st.get("estimated_minutes") or 15)
                     except (TypeError, ValueError):
-                        est_min = 35
+                        raw_est = 15
+                    est_min = _clamp_step_minutes(
+                        raw_est,
+                        branch=final_branch,
+                        action=raw_action,
+                        matched_node=matched_node,
+                    )
                     reason = str(st.get("reason") or "Paso clave de la ruta de examen.").strip()
                     clean_steps.append(
                         {
@@ -3363,6 +3678,7 @@ def generate_exam_route_with_ai(
                         "date": d_date,
                         "focus": d_focus,
                         "steps": clean_steps,
+                        "total_minutes": sum(int(s["estimated_minutes"]) for s in clean_steps),
                     }
                 )
 
@@ -3370,8 +3686,13 @@ def generate_exam_route_with_ai(
             raise ValueError("La IA no devolvió pasos válidos")
 
         raw_uncovered = parsed.get("uncovered_topics")
+        corpus = _topic_corpus_from_nodes(nodes)
         uncovered = (
-            [str(x).strip() for x in raw_uncovered if str(x).strip()][:12]
+            [
+                str(x).strip()
+                for x in raw_uncovered
+                if str(x).strip() and not _is_topic_covered_in_corpus(str(x).strip(), corpus)
+            ][:12]
             if isinstance(raw_uncovered, list)
             else []
         )
@@ -3398,6 +3719,7 @@ def generate_exam_route_with_ai(
     except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         fallback = _build_fallback_exam_route(
             course_title=course_title,
+            engine_type=engine_type,
             nodes=nodes,
             exam_dt=exam_dt,
             today=today_dt,
@@ -3405,8 +3727,310 @@ def generate_exam_route_with_ai(
             hours_per_day=hours_per_day,
             goal=goal,
             exam_topics=exam_topics,
+            extra_round=extra_round,
         )
         return (fallback, exam_dt, days_left, "local_fallback")
+
+
+def generate_day_check_with_ai(
+    *,
+    course_title: str,
+    engine_type: str,
+    day_label: str,
+    nodes: list[dict[str, Any]],
+    preferred_provider: str = "auto",
+) -> tuple[list[dict[str, Any]], str]:
+    """Genera 4 a 6 preguntas cruzadas integradoras para cerrar el día ('Veamos qué aprendiste')."""
+    if not nodes:
+        return ([], "local_fallback")
+
+    valid_by_id = {str(n["id"]): n for n in nodes}
+    target_count = max(4, min(6, len(nodes)))
+
+    compact_nodes = [
+        {
+            "id": str(n["id"]),
+            "title": str(n["title"]),
+            "summary": str(n.get("summary") or "")[:240],
+            "story_script": str(n.get("story_script") or "")[:500],
+            "rubric_points": [
+                str(pt)
+                for p in (n.get("eval_prompts") or [])
+                for pt in (p.get("rubric_points") or [])
+                if str(pt).strip()
+            ][:4],
+        }
+        for n in nodes[:8]
+    ]
+
+    try:
+        system_prompt = (
+            "Eres el Evaluador Integrador de Brotal. Tu tarea es crear el control de cierre del día 'Veamos qué aprendiste'.\n"
+            "Genera ENTRE 4 Y 6 PREGUNTAS CRUZADAS INTEGRADORAS a ciegas que conecten los nodos estudiados hoy.\n"
+            "REGLAS:\n"
+            "1. Responde SOLO JSON válido: {\"questions\": [{\"id\": \"dc1\", \"node_id\": \"...\", "
+            "\"node_title\": \"...\", \"question\": \"...\", \"challenge_type\": \"concept\", \"rubric_points\": [\"...\", \"...\"]}]}\n"
+            "2. Cada `node_id` DEBE existir exactamente en `nodes`.\n"
+            "3. Las preguntas deben mezclar aplicación práctica, detección de errores típicos y conexión entre nodos del día (sin regalar respuestas).\n"
+            "4. Cada pregunta debe tener 2 a 3 `rubric_points` claros y verificables."
+        )
+        user_payload = {
+            "course_title": course_title,
+            "engine_type": engine_type,
+            "day_label": day_label,
+            "target_questions": target_count,
+            "nodes": compact_nodes,
+        }
+        comp = complete_chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+            preferred_provider=preferred_provider,
+            json_mode=True,
+            temperature=0.5,
+            max_tokens=2048,
+        )
+        parsed = extract_json_object(comp.text)
+        raw_qs = parsed.get("questions")
+        if not isinstance(raw_qs, list) or not raw_qs:
+            raise ValueError("Sin preguntas válidas para day-check")
+
+        clean_qs: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_qs[:6]):
+            if not isinstance(item, dict):
+                continue
+            cand_nid = str(item.get("node_id") or "").strip()
+            node_ref = valid_by_id.get(cand_nid) or nodes[idx % len(nodes)]
+            q_text = str(item.get("question") or "").strip()
+            if not q_text:
+                continue
+            rpts = [str(p).strip() for p in (item.get("rubric_points") or []) if str(p).strip()]
+            if not rpts:
+                rpts = [f"Aplica con precisión {node_ref['title']}", "Justifica la relación con el bloque del día"]
+            ct = str(item.get("challenge_type") or "concept").strip().lower()
+            if ct not in ALL_VALID_CHALLENGE_TYPES:
+                ct = "concept"
+            clean_qs.append(
+                {
+                    "id": f"dc{len(clean_qs) + 1}",
+                    "node_id": str(node_ref["id"]),
+                    "node_title": str(node_ref["title"]),
+                    "question": q_text,
+                    "challenge_type": ct,
+                    "rubric_points": rpts[:4],
+                }
+            )
+        if len(clean_qs) < 4:
+            raise ValueError("Menos de 4 preguntas generadas")
+        return (clean_qs[:6], comp.provider)
+    except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        templates = [
+            "Cierre integrador ({title}): explica sin apuntes el mecanismo central y cómo se conecta con {other}.",
+            "Caso práctico rápido ({title}): plantea un ejemplo concreto donde aplicarías este concepto y qué error evitarías.",
+            "Diagnóstico a ciegas ({title}): ¿qué falla si alguien confunde las reglas clave de este tema con {other}?",
+            "Síntesis de examen ({title}): resume en 2-3 ideas verificables qué debes demostrar para aprobar este tema.",
+            "Transferencia cruzada ({title}): combina lo aprendido hoy aquí con {other} para resolver una situación real.",
+            "Verificación final ({title}): ¿cuál es el punto más sutil o trampa típica que debes cuidar en la prueba?",
+        ]
+        fallback_qs: list[dict[str, Any]] = []
+        for idx in range(target_count):
+            n = nodes[idx % len(nodes)]
+            other = nodes[(idx + 1) % len(nodes)]
+            n_prompts = n.get("eval_prompts") or []
+            pts = [
+                str(pt).strip()
+                for p in n_prompts
+                for pt in (p.get("rubric_points") or [])
+                if str(pt).strip()
+            ][:3]
+            if not pts:
+                summary_snippet = str(n.get("summary") or n["title"]).strip()
+                pts = [
+                    f"Explica el concepto clave de {n['title']}",
+                    f"Relaciona correctamente: {summary_snippet[:100]}",
+                ]
+            q_text = templates[idx % len(templates)].format(
+                title=n["title"],
+                other=other["title"] if other["id"] != n["id"] else course_title,
+            )
+            fallback_qs.append(
+                {
+                    "id": f"dc{idx + 1}",
+                    "node_id": str(n["id"]),
+                    "node_title": str(n["title"]),
+                    "question": q_text,
+                    "challenge_type": "concept",
+                    "rubric_points": pts,
+                }
+            )
+        return (fallback_qs, "local_fallback")
+
+
+def evaluate_day_check_with_ai(
+    *,
+    course_title: str,
+    engine_type: str,
+    day_label: str,
+    questions: list[dict[str, Any]],
+    answers_by_prompt: dict[str, str],
+    nodes_by_id: dict[str, dict[str, Any]],
+    preferred_provider: str = "auto",
+) -> dict[str, Any]:
+    """Evalúa el control de cierre del día, detecta nodos débiles y sugiere ronda extra si aprueba."""
+    from app.services.evaluator import PASS_SCORE, evaluate_rubric, score_from_feedback
+
+    try:
+        system_prompt = (
+            "Eres el Evaluador Integrador de Brotal para el cierre del día ('Veamos qué aprendiste').\n"
+            "Evalúa las respuestas a ciegas del estudiante con nota de 1.0 a 10.0 (se aprueba con >= 7.0).\n"
+            "REGLAS:\n"
+            "1. Responde SOLO JSON válido: {\"score\": 8.2, \"summary\": \"...\", "
+            "\"weak_nodes\": [{\"node_id\": \"...\", \"title\": \"...\", \"reason\": \"...\", \"suggested_minutes\": 15}], "
+            "\"recommend_extra_round\": true}\n"
+            "2. Incluye en `weak_nodes` únicamente los nodos donde el estudiante mostró vacíos, imprecisiones o respuestas vacías.\n"
+            "3. Si `score >= 7.0`, pon `recommend_extra_round: true` y en `summary` da una recomendación concreta para seguir puliendo si le queda tiempo hoy."
+        )
+        qa_pairs = [
+            {
+                "id": str(q["id"]),
+                "node_id": str(q["node_id"]),
+                "node_title": str(q["node_title"]),
+                "question": str(q["question"]),
+                "rubric_points": list(q.get("rubric_points") or []),
+                "student_answer": str(answers_by_prompt.get(str(q["id"]), "")),
+            }
+            for q in questions
+        ]
+        user_payload = {
+            "course_title": course_title,
+            "engine_type": engine_type,
+            "day_label": day_label,
+            "items": qa_pairs,
+        }
+        comp = complete_chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+            preferred_provider=preferred_provider,
+            json_mode=True,
+            temperature=0.25,
+            max_tokens=1536,
+        )
+        parsed = extract_json_object(comp.text)
+        raw_score = float(parsed["score"])
+        score = round(max(1.0, min(10.0, raw_score)), 1)
+        passed = score >= PASS_SCORE
+        summary = str(parsed.get("summary") or "").strip()
+        raw_weak = parsed.get("weak_nodes")
+        weak_nodes: list[dict[str, Any]] = []
+        if isinstance(raw_weak, list):
+            seen_ids: set[str] = set()
+            for item in raw_weak[:6]:
+                if not isinstance(item, dict):
+                    continue
+                nid = str(item.get("node_id") or "").strip()
+                if not nid or nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                ref = nodes_by_id.get(nid)
+                title = str(item.get("title") or (ref["title"] if ref else nid)).strip()
+                reason = str(item.get("reason") or "Conviene repasar este nodo con preguntas nuevas.").strip()
+                try:
+                    mins = max(5, min(30, int(item.get("suggested_minutes") or 15)))
+                except (TypeError, ValueError):
+                    mins = 15
+                weak_nodes.append(
+                    {
+                        "node_id": nid,
+                        "title": title,
+                        "reason": reason,
+                        "suggested_minutes": mins,
+                    }
+                )
+        recommend_extra = bool(parsed.get("recommend_extra_round")) if passed else False
+        if passed and not recommend_extra:
+            recommend_extra = True
+        if not summary:
+            summary = (
+                f"¡Buen cierre de {day_label} ({score:.1f}/10)! Si te queda tiempo hoy, te conviene una ronda extra de talleres y pulido."
+                if passed
+                else f"Obtuviste {score:.1f}/10 en {day_label}. Refuerza los nodos débiles detectados antes de avanzar."
+            )
+        return {
+            "score": score,
+            "passed": passed,
+            "summary": summary,
+            "weak_nodes": weak_nodes,
+            "recommend_extra_round": recommend_extra,
+            "provider": comp.provider,
+        }
+    except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        eval_prompts_fmt = [
+            {
+                "id": str(q["id"]),
+                "question": str(q["question"]),
+                "rubric_points": list(q.get("rubric_points") or [f"Explica {q['node_title']}"]),
+            }
+            for q in questions
+        ]
+        raw_fb = evaluate_rubric(eval_prompts_fmt, answers_by_prompt, None)
+        score = score_from_feedback(raw_fb)
+        passed = score >= PASS_SCORE
+
+        by_prompt_cov: dict[str, tuple[int, int]] = {}
+        for f in raw_fb:
+            pid = str(f["prompt_id"])
+            cov, tot = by_prompt_cov.get(pid, (0, 0))
+            by_prompt_cov[pid] = (cov + (1 if f["covered"] else 0), tot + 1)
+
+        weak_nodes_fb: list[dict[str, Any]] = []
+        seen_weak: set[str] = set()
+        for q in questions:
+            qid = str(q["id"])
+            nid = str(q["node_id"])
+            cov, tot = by_prompt_cov.get(qid, (0, 1))
+            ans_txt = str(answers_by_prompt.get(qid, "")).strip()
+            ratio = cov / max(1, tot)
+            if (not ans_txt or ratio < 0.7) and nid not in seen_weak:
+                seen_weak.add(nid)
+                ref = nodes_by_id.get(nid)
+                title = str(q.get("node_title") or (ref["title"] if ref else nid))
+                reason = (
+                    "Respuesta vacía o incompleta en el control integrador del día."
+                    if not ans_txt
+                    else "Cobertura parcial de los puntos clave; conviene un refuerzo rápido a ciegas."
+                )
+                weak_nodes_fb.append(
+                    {
+                        "node_id": nid,
+                        "title": title,
+                        "reason": reason,
+                        "suggested_minutes": 15,
+                    }
+                )
+
+        if passed:
+            summary = (
+                f"¡Excelente cierre de {day_label} ({score:.1f}/10)! Retuviste los conceptos clave del día. "
+                "Si aún te queda tiempo hoy, activa una ronda extra para practicar talleres y pulir los nodos que sigan bajo 3/3."
+            )
+        else:
+            weak_names = ", ".join(w["title"] for w in weak_nodes_fb[:3]) or "los nodos revisados hoy"
+            summary = (
+                f"Cierre de {day_label}: {score:.1f}/10 (aún bajo 7.0). "
+                f"Antes de seguir, dedica 15 min de refuerzo focalizado a: {weak_names}."
+            )
+
+        return {
+            "score": score,
+            "passed": passed,
+            "summary": summary,
+            "weak_nodes": weak_nodes_fb,
+            "recommend_extra_round": passed,
+            "provider": "local_fallback",
+        }
 
 
 # ---------------------------------------------------------------------------

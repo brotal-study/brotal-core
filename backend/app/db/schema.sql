@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS node_progress (
   best_score        REAL NOT NULL DEFAULT 0,
   last_score        REAL,
   last_practiced_at TEXT,
+  consecutive_fails INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (course_id, node_id),
   FOREIGN KEY (course_id, node_id) REFERENCES course_nodes(course_id, id) ON DELETE CASCADE
 );

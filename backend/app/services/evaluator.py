@@ -40,6 +40,9 @@ class EvalResult:
     training_reps: int
     next_review_at: datetime | None
     best_score: float = 0.0
+    consecutive_fails: int = 0
+    demoted: bool = False
+    demotion_warning: bool = False
 
 
 def _cooldown_delta(cooldown_mode: str, new_mastery_level: int) -> timedelta:
@@ -60,13 +63,18 @@ def apply_evaluation(
     score: float,
     cooldown_mode: str,
     now: datetime,
+    consecutive_fails: int = 0,
 ) -> EvalResult:
     clamped_score = round(max(1.0, min(10.0, float(score))), 1)
     passed = clamped_score >= PASS_SCORE
     new_best = max(float(best_score), clamped_score)
     in_cooldown = next_review_at is not None and next_review_at > now
 
+    demoted = False
+    demotion_warning = False
+
     if passed:
+        new_consecutive_fails = 0
         if not in_cooldown and mastery_level < MAX_MASTERY:
             new_mastery = mastery_level + 1
             counted_mastery = True
@@ -78,10 +86,23 @@ def apply_evaluation(
             new_reps = training_reps + 1
             new_next_review = next_review_at
     else:
-        new_mastery = mastery_level
+        new_fails = max(0, int(consecutive_fails)) + 1
         counted_mastery = False
         new_reps = training_reps
-        new_next_review = next_review_at
+        if mastery_level > 0 and new_fails >= 2:
+            new_mastery = mastery_level - 1
+            new_consecutive_fails = 0
+            new_next_review = None
+            demoted = True
+        elif mastery_level > 0 and new_fails == 1:
+            new_mastery = mastery_level
+            new_consecutive_fails = 1
+            new_next_review = next_review_at
+            demotion_warning = True
+        else:
+            new_mastery = mastery_level
+            new_consecutive_fails = new_fails
+            new_next_review = next_review_at
 
     return EvalResult(
         score=clamped_score,
@@ -91,6 +112,9 @@ def apply_evaluation(
         training_reps=new_reps,
         next_review_at=new_next_review,
         best_score=new_best,
+        consecutive_fails=new_consecutive_fails,
+        demoted=demoted,
+        demotion_warning=demotion_warning,
     )
 
 

@@ -43,12 +43,25 @@ def _migrate_user_profile(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_node_progress(conn: sqlite3.Connection) -> None:
+    """Agrega columnas nuevas a node_progress de forma idempotente en bases existentes."""
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(node_progress);").fetchall()
+    }
+    if "consecutive_fails" not in cols:
+        conn.execute(
+            "ALTER TABLE node_progress ADD COLUMN consecutive_fails INTEGER NOT NULL DEFAULT 0;"
+        )
+
+
 def init_db() -> None:
     conn = _connect()
     try:
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA foreign_keys = ON;")
         _migrate_user_profile(conn)
+        _migrate_node_progress(conn)
         conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
         conn.commit()
     finally:

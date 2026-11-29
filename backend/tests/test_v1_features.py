@@ -1982,7 +1982,11 @@ def test_language_studio_interactive_evaluation_offline_and_with_ai(
     assert perf["evaluated_by"] == "local_fallback"
     assert perf["passed"] is True
     assert perf["score"] == 10.0
+    assert perf["questions_upgraded"] is True
     assert all(r["status"] == "passed" for r in perf["prompt_reviews"])
+
+    # Restaurar preguntas del fixture para validar errores exactos y payload IA en pasos 2 y 3
+    assert client.post("/api/v1/courses/install-pack", json=interactive_pack).status_code == 200
 
     # 2. Evaluación offline con errores reales -> devuelve diagnósticos, code_fixes y audio_text en dictation
     ev_err = client.post(
@@ -3458,3 +3462,323 @@ def test_complete_chat_prioritizes_gemini_for_large_ingest_and_blocks_8b_fallbac
     )
     assert res_short.provider == "groq"
     assert called == ["groq"]
+
+
+def test_v140_consecutive_fails_demotion_and_reset_on_pass(client: TestClient) -> None:
+    """v1.4.0: 2 fallos seguidos en mastery > 0 degradan 1 nivel y limpian cooldown; aprobar resetea consecutive_fails."""
+    demo_pack = json.loads((fixtures_dir() / "demo_pack.json").read_text(encoding="utf-8"))
+    assert client.post("/api/v1/courses/install-pack", json=demo_pack).status_code == 200
+    cid = "cl-pucv-inf2324-ccna1"
+    nid = "B1-P2"
+
+    # Subir B1-P2 a 1/3
+    ev_up = client.post(
+        f"/api/v1/study/{cid}/{nid}/evaluate",
+        json={"answers": [{"prompt_id": "q1", "text": "Respuesta completa"}], "score": 8.5, "cooldown_mode": "semester"},
+    )
+    assert ev_up.status_code == 200
+    up_body = ev_up.json()
+    assert up_body["progress"]["mastery_level"] == 1
+    assert up_body["progress"]["consecutive_fails"] == 0
+    assert up_body["demoted"] is False
+    assert up_body["demotion_warning"] is False
+    assert up_body["questions_upgraded"] is True
+
+    # Fallo #1 en 1/3 -> mantiene nivel 1, consecutive_fails=1, demotion_warning=True
+    ev_fail1 = client.post(
+        f"/api/v1/study/{cid}/{nid}/evaluate",
+        json={"answers": [{"prompt_id": "q1", "text": "Incompleta"}], "score": 5.0},
+    )
+    assert ev_fail1.status_code == 200
+    f1 = ev_fail1.json()
+    assert f1["passed"] is False
+    assert f1["progress"]["mastery_level"] == 1
+    assert f1["progress"]["consecutive_fails"] == 1
+    assert f1["demotion_warning"] is True
+    assert f1["demoted"] is False
+
+    # Aprobar en cooldown resetea consecutive_fails a 0 sin degradar
+    ev_recover = client.post(
+        f"/api/v1/study/{cid}/{nid}/evaluate",
+        json={"answers": [{"prompt_id": "q1", "text": "Recuperado"}], "score": 8.0},
+    )
+    assert ev_recover.status_code == 200
+    rec = ev_recover.json()
+    assert rec["passed"] is True
+    assert rec["progress"]["mastery_level"] == 1
+    assert rec["progress"]["consecutive_fails"] == 0
+    assert rec["demoted"] is False
+    assert rec["demotion_warning"] is False
+
+    # Dos fallos seguidos desde 1/3 -> fallo 1 advierte, fallo 2 degrada a 0/3 y limpia next_review_at
+    ev_f1 = client.post(
+        f"/api/v1/study/{cid}/{nid}/evaluate",
+        json={"answers": [{"prompt_id": "q1", "text": "Fallo 1"}], "score": 4.5},
+    )
+    assert ev_f1.status_code == 200
+    assert ev_f1.json()["demotion_warning"] is True
+    assert ev_f1.json()["progress"]["consecutive_fails"] == 1
+
+    ev_f2 = client.post(
+        f"/api/v1/study/{cid}/{nid}/evaluate",
+        json={"answers": [{"prompt_id": "q1", "text": "Fallo 2"}], "score": 4.0},
+    )
+    assert ev_f2.status_code == 200
+    f2 = ev_f2.json()
+    assert f2["demoted"] is True
+    assert f2["demotion_warning"] is False
+    assert f2["progress"]["mastery_level"] == 0
+    assert f2["progress"]["consecutive_fails"] == 0
+    assert f2["progress"]["next_review_at"] is None
+    assert f2["questions_upgraded"] is True
+
+    # GET /tree refleja el estado degradado
+    tree = client.get(f"/api/v1/courses/{cid}/tree").json()
+    assert tree["progress"][nid]["mastery_level"] == 0
+    assert tree["progress"][nid]["consecutive_fails"] == 0
+    assert tree["progress"][nid]["next_review_at"] is None
+
+
+def test_v140_regenerate_questions_adaptive_difficulty_ladder() -> None:
+    """v1.4.0: regenerate_questions_with_ai escala cantidad y exigencia en niveles 0 (2-3), 1 (3-4) y 2 (4-5)."""
+    from app.services import ai_router
+
+    base_prompts = [
+        {
+            "id": "q1",
+            "question": "¿Cuál es la diferencia entre OSI y TCP/IP?",
+            "rubric_points": ["Distingue 7 capas OSI de 4 capas TCP/IP", "Relaciona encapsulamiento"],
+            "challenge_type": "concept",
+            "language": "text",
+        },
+        {
+            "id": "q2",
+            "question": "¿Qué rol cumplen IEEE e IETF?",
+            "rubric_points": ["IEEE estandariza capas bajas", "IETF publica RFCs de Internet"],
+            "challenge_type": "concept",
+            "language": "text",
+        },
+    ]
+
+    qs_lvl0, prov0 = ai_router.regenerate_questions_with_ai(
+        course_title="Redes de Computadores",
+        world_metaphor="Edificio NetTower",
+        node_title="Modelo OSI vs TCP/IP",
+        node_summary="Capas de red y encapsulamiento",
+        story_script="OSI divide la red en 7 capas y TCP/IP en 4 capas funcionales.",
+        eval_prompts=base_prompts,
+        branch="theory",
+        difficulty_level=0,
+    )
+    assert prov0 == "local_fallback"
+    assert 2 <= len(qs_lvl0) <= 3
+
+    qs_lvl1, prov1 = ai_router.regenerate_questions_with_ai(
+        course_title="Redes de Computadores",
+        world_metaphor="Edificio NetTower",
+        node_title="Modelo OSI vs TCP/IP",
+        node_summary="Capas de red y encapsulamiento",
+        story_script="OSI divide la red en 7 capas y TCP/IP en 4 capas funcionales.",
+        eval_prompts=base_prompts,
+        branch="theory",
+        difficulty_level=1,
+    )
+    assert prov1 == "local_fallback"
+    assert 3 <= len(qs_lvl1) <= 4
+
+    qs_lvl2, prov2 = ai_router.regenerate_questions_with_ai(
+        course_title="Redes de Computadores",
+        world_metaphor="Edificio NetTower",
+        node_title="Modelo OSI vs TCP/IP",
+        node_summary="Capas de red y encapsulamiento",
+        story_script="OSI divide la red en 7 capas y TCP/IP en 4 capas funcionales.",
+        eval_prompts=base_prompts,
+        branch="theory",
+        difficulty_level=2,
+    )
+    assert prov2 == "local_fallback"
+    assert 4 <= len(qs_lvl2) <= 5
+
+
+def test_v140_exam_route_realistic_time_clamping_and_bilingual_topics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v1.4.0: clamping anti-inflado (repaso <= 15m, teoría <= 25m, total_minutes exacto) y 0 falsos positivos ES/EN."""
+    from datetime import date, timedelta
+
+    from app.services import ai_router
+
+    today = date(2026, 6, 1)
+    exam_dt = (today + timedelta(days=3)).isoformat()
+    nodes = [
+        {
+            "id": "N1",
+            "title": "Comida y Restaurante",
+            "block": "Bloque 1",
+            "branch": "theory",
+            "parent_ids": [],
+            "mastery_level": 2,
+            "best_score": 9.0,
+            "last_score": 9.0,
+            "consecutive_fails": 0,
+            "summary": "Vocabulario para ordenar comida, bebidas y menús en restaurantes.",
+            "story_script": "Aprenderás a pedir comida en un restaurante usando cuantificadores.",
+        },
+        {
+            "id": "N2",
+            "title": "Casa, Muebles y Habitaciones",
+            "block": "Bloque 1",
+            "branch": "theory",
+            "parent_ids": ["N1"],
+            "mastery_level": 0,
+            "best_score": 0.0,
+            "last_score": None,
+            "consecutive_fails": 0,
+            "summary": "Descripción de muebles y objetos del hogar.",
+            "story_script": "Usa there is y there are para describir muebles en tu casa.",
+        },
+        {
+            "id": "P1",
+            "title": "Taller Oral Integrador",
+            "block": "Práctica",
+            "branch": "practice",
+            "parent_ids": ["N2"],
+            "mastery_level": 0,
+            "best_score": 0.0,
+            "last_score": None,
+            "consecutive_fails": 0,
+            "summary": "Simulacro completo de examen.",
+            "story_script": "Simulacro oral y escrito.",
+        },
+    ]
+
+    # Simular un LLM que infla tiempos a 60 min y reporta falsos positivos bilingües ('Food', 'Furniture')
+    def fake_complete_chat(_messages: list[dict[str, str]], **_kwargs: Any) -> AiCompletion:
+        payload = {
+            "strategy_summary": "Plan intensivo.",
+            "recommended_cooldown_mode": "urgency",
+            "days": [
+                {
+                    "day_label": "Día 1 (Hoy)",
+                    "date": today.isoformat(),
+                    "focus": "Bloque inicial",
+                    "steps": [
+                        {
+                            "node_id": "N1",
+                            "node_title": "Comida y Restaurante",
+                            "branch": "theory",
+                            "action": "spaced_review",
+                            "target_mastery": 3,
+                            "estimated_minutes": 60,
+                            "reason": "Repaso espaciado.",
+                        },
+                        {
+                            "node_id": "N2",
+                            "node_title": "Casa, Muebles y Habitaciones",
+                            "branch": "theory",
+                            "action": "study_and_eval",
+                            "target_mastery": 1,
+                            "estimated_minutes": 55,
+                            "reason": "Teoría nueva.",
+                        },
+                        {
+                            "node_id": "P1",
+                            "node_title": "Taller Oral Integrador",
+                            "branch": "practice",
+                            "action": "practice_exam",
+                            "target_mastery": 1,
+                            "estimated_minutes": 75,
+                            "reason": "Simulacro.",
+                        },
+                    ],
+                }
+            ],
+            "uncovered_topics": ["Food", "Furniture", "Quantum Mechanics"],
+        }
+        return AiCompletion(text=json.dumps(payload), provider="groq", model="llama-3.3-70b-versatile")
+
+    monkeypatch.setattr(ai_router, "complete_chat", fake_complete_chat)
+
+    route_ai, _ed, _dl, prov = ai_router.generate_exam_route_with_ai(
+        course_title="Inglés 1",
+        engine_type="language_studio",
+        nodes=nodes,
+        exam_date=exam_dt,
+        hours_per_day=2.0,
+        exam_topics="Food\nFurniture\nQuantum Mechanics",
+        today=today,
+    )
+    assert prov == "groq"
+    day0 = route_ai["days"][0]
+    steps = day0["steps"]
+    assert steps[0]["estimated_minutes"] <= 15  # repaso espaciado nunca > 15 min
+    assert steps[1]["estimated_minutes"] <= 25  # teoría nueva nunca > 25 min
+    assert steps[2]["estimated_minutes"] <= 35  # práctica nunca > 35 min
+    assert day0["total_minutes"] == sum(s["estimated_minutes"] for s in steps)
+    # Food y Furniture están cubiertos semánticamente por los nodos en español; Quantum Mechanics no
+    assert "Food" not in route_ai["uncovered_topics"]
+    assert "Furniture" not in route_ai["uncovered_topics"]
+    assert "Quantum Mechanics" in route_ai["uncovered_topics"]
+
+    # Verificar también el detector offline directamente
+    offline_uncovered = ai_router._detect_uncovered_topics("Food\nRestaurant\nFurniture\nAstrophysics", nodes)
+    assert "Food" not in offline_uncovered
+    assert "Restaurant" not in offline_uncovered
+    assert "Furniture" not in offline_uncovered
+    assert "Astrophysics" in offline_uncovered
+
+
+def test_v140_exam_route_day_check_generate_and_evaluate_offline(client: TestClient) -> None:
+    """v1.4.0: endpoints /exam-route/day-check y /day-check/evaluate funcionan offline con 4-6 preguntas y weak_nodes."""
+    demo_pack = json.loads((fixtures_dir() / "demo_pack.json").read_text(encoding="utf-8"))
+    assert client.post("/api/v1/courses/install-pack", json=demo_pack).status_code == 200
+    cid = "cl-pucv-inf2324-ccna1"
+    node_ids = [n["id"] for n in demo_pack["nodes"][:3]]
+
+    gen_res = client.post(
+        f"/api/v1/courses/{cid}/exam-route/day-check",
+        json={"node_ids": node_ids, "day_label": "Día 1 (Hoy)"},
+    )
+    assert gen_res.status_code == 200, gen_res.text
+    gen_body = gen_res.json()
+    assert gen_body["day_label"] == "Día 1 (Hoy)"
+    assert gen_body["provider"] == "local_fallback"
+    questions = gen_body["questions"]
+    assert 4 <= len(questions) <= 6
+    assert all(q["node_id"] in node_ids for q in questions)
+
+    # Evaluación reprobada (respuestas vacías) -> passed=False, weak_nodes no vacío, recommend_extra_round=False
+    eval_fail = client.post(
+        f"/api/v1/courses/{cid}/exam-route/day-check/evaluate",
+        json={
+            "day_label": "Día 1 (Hoy)",
+            "questions": questions,
+            "answers": [{"prompt_id": q["id"], "text": ""} for q in questions],
+        },
+    )
+    assert eval_fail.status_code == 200, eval_fail.text
+    fail_body = eval_fail.json()
+    assert fail_body["passed"] is False
+    assert fail_body["score"] < 7.0
+    assert fail_body["recommend_extra_round"] is False
+    assert len(fail_body["weak_nodes"]) >= 1
+    assert fail_body["provider"] == "local_fallback"
+
+    # Evaluación aprobada cubriendo todos los rubric_points -> passed=True y recommend_extra_round=True
+    eval_pass = client.post(
+        f"/api/v1/courses/{cid}/exam-route/day-check/evaluate",
+        json={
+            "day_label": "Día 1 (Hoy)",
+            "questions": questions,
+            "answers": [
+                {"prompt_id": q["id"], "text": " ".join(q["rubric_points"])}
+                for q in questions
+            ],
+        },
+    )
+    assert eval_pass.status_code == 200, eval_pass.text
+    pass_body = eval_pass.json()
+    assert pass_body["passed"] is True
+    assert pass_body["score"] >= 7.0
+    assert pass_body["recommend_extra_round"] is True
+    assert pass_body["provider"] == "local_fallback"
