@@ -4109,3 +4109,39 @@ def test_v150_small_upload_uses_single_pass_without_extra_latency(
     assert calls == 1
     assert body["coverage_pct"] == 100
     assert body["coverage_warning"] is None
+
+
+def test_v151_markdown_tables_preserved_in_story_and_stripped_from_tts() -> None:
+    """Regresion v1.5.1: tablas Markdown se preservan en historia y se excluyen del audio TTS."""
+    from app.services.ai_router import _strip_bullets
+    from app.services.ingest import _strip_bullet_lists
+    from app.services.tts import strip_code_blocks_and_markdown_for_tts
+
+    story = (
+        "En Present Simple la regla cambia en tercera persona.\n\n"
+        "| Pronombre | Afirmativo | Negativo | Pregunta |\n"
+        "| :--- | :--- | :--- | :--- |\n"
+        "| I / You / We / They | work | don't work | Do you work? |\n"
+        "| He / She / It | **works** | doesn't work | Does she work? |\n\n"
+        "Recuerda no agregar **-s** despues de `doesn't`."
+    )
+
+    # 1. TTS debe omitir completamente la tabla y conservar ambos parrafos
+    spoken = strip_code_blocks_and_markdown_for_tts(story)
+    assert "Pronombre" not in spoken
+    assert "doesn't work" not in spoken
+    assert "|" not in spoken
+    assert "En Present Simple la regla cambia en tercera persona." in spoken
+    assert "Recuerda no agregar -s despues de doesn't." in spoken
+
+    # 2. Tabla sin pipes exteriores tambien se omite en TTS
+    story_no_outer = "Intro.\n\nForma | Uso\n--- | ---\nmuch | incontable\n\nCierre."
+    spoken2 = strip_code_blocks_and_markdown_for_tts(story_no_outer)
+    assert "incontable" not in spoken2
+    assert "Intro." in spoken2 and "Cierre." in spoken2
+
+    # 3. _strip_bullets y _strip_bullet_lists preservan la tabla intacta
+    assert "| Pronombre | Afirmativo | Negativo | Pregunta |" in _strip_bullets(story)
+    assert "| :--- | :--- | :--- | :--- |" in _strip_bullets(story)
+    assert "| Pronombre | Afirmativo | Negativo | Pregunta |" in _strip_bullet_lists(story)
+    assert "| :--- | :--- | :--- | :--- |" in _strip_bullet_lists(story)

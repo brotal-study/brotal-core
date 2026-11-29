@@ -39,7 +39,7 @@ import {
 } from '../../api/study'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
-import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
+import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import { getLanguageExtension } from './CodeChallengeInput'
 import CinemaReelModal from './CinemaReelModal'
 import CodeScenePlayer, { STORYBOARD_VARIANT_META } from './CodeScenePlayer'
@@ -692,7 +692,11 @@ export default function StoryTab({
       )}
 
       {regenerating && (
-        <ProgressBar pct={regenProgress.pct} label={regenProgress.label} />
+        <ProgressBar
+          pct={regenProgress.pct}
+          label={regenProgress.label}
+          elapsedSec={regenProgress.elapsedSec}
+        />
       )}
 
       {supportsCinemaReel && (
@@ -882,6 +886,17 @@ export default function StoryTab({
             )
           }
 
+          if (block.type === 'table') {
+            return (
+              <StoryTableCard
+                key={`table-${bIdx}`}
+                headers={block.headers}
+                rows={block.rows}
+                accentTone={resolvedEngine === 'language_studio' ? 'teal' : 'indigo'}
+              />
+            )
+          }
+
           const pSentences = block.sentences
           return (
             <p key={`p-${block.paragraphIndex}-${bIdx}`} className="break-words">
@@ -1018,6 +1033,11 @@ function StoryCodeBlock({
   const [copied, setCopied] = useState(false)
   const [loadingVoice, setLoadingVoice] = useState(false)
   const [playingVoice, setPlayingVoice] = useState(false)
+  const voiceProgress = useTimedProgress(
+    loadingVoice,
+    [{ atPct: 0, label: 'Generando audio...' }],
+    3000,
+  )
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null)
   const voiceUrlRef = useRef<string | null>(null)
   const voiceAbortRef = useRef<AbortController | null>(null)
@@ -1144,13 +1164,17 @@ function StoryCodeBlock({
               className="inline-flex items-center gap-1 rounded border border-sky-300 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-900 hover:bg-sky-50 dark:border-sky-700 dark:bg-slate-900 dark:text-sky-200 dark:hover:bg-sky-950"
             >
               {loadingVoice ? (
-                <Loader2 size={12} className="animate-spin" />
+                <ProgressRing pct={voiceProgress.pct} size={12} />
               ) : playingVoice ? (
                 <Square size={11} />
               ) : (
                 <Volume2 size={12} />
               )}
-              {loadingVoice ? 'Cargando...' : playingVoice ? 'Detener' : 'Escuchar en inglés'}
+              {loadingVoice
+                ? `Audio ${voiceProgress.pct}%`
+                : playingVoice
+                  ? 'Detener'
+                  : 'Escuchar en inglés'}
             </button>
             <button
               type="button"
@@ -1201,6 +1225,90 @@ function StoryCodeBlock({
           highlightActiveLine: false,
         }}
       />
+    </div>
+  )
+}
+
+function renderInlineCellText(raw: string) {
+  const tokens = raw.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).filter(Boolean)
+  return tokens.map((tok, i) => {
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
+      return (
+        <strong key={i} className="font-semibold text-slate-950 dark:text-white">
+          {tok.slice(2, -2)}
+        </strong>
+      )
+    }
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
+      return (
+        <code
+          key={i}
+          className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.88em] text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      )
+    }
+    return <span key={i}>{tok}</span>
+  })
+}
+
+export function StoryTableCard({
+  headers,
+  rows,
+  accentTone = 'teal',
+}: {
+  headers: string[]
+  rows: string[][]
+  accentTone?: 'teal' | 'indigo'
+}) {
+  const headerClasses =
+    accentTone === 'teal'
+      ? 'bg-teal-50/90 text-teal-950 dark:bg-teal-950/55 dark:text-teal-100'
+      : 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-950/55 dark:text-indigo-100'
+  const borderClasses =
+    accentTone === 'teal'
+      ? 'border-teal-200/90 dark:border-teal-800/70'
+      : 'border-indigo-200/90 dark:border-indigo-800/70'
+
+  return (
+    <div
+      className={`my-1.5 overflow-x-auto rounded-lg border bg-white shadow-xs dark:bg-slate-900/75 ${borderClasses}`}
+    >
+      <table className="w-full min-w-[320px] border-collapse text-left text-xs sm:text-[13px]">
+        <thead>
+          <tr className={`border-b ${borderClasses} ${headerClasses}`}>
+            {headers.map((h, idx) => (
+              <th key={idx} className="px-3 py-2 font-semibold whitespace-nowrap">
+                {renderInlineCellText(h)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+          {rows.map((row, rIdx) => (
+            <tr
+              key={rIdx}
+              className={
+                rIdx % 2 === 1
+                  ? 'bg-slate-50/70 dark:bg-slate-800/35'
+                  : 'bg-white dark:bg-transparent'
+              }
+            >
+              {headers.map((_, cIdx) => (
+                <td
+                  key={cIdx}
+                  className={`px-3 py-2 align-top text-slate-800 dark:text-slate-200 ${
+                    cIdx === 0 ? 'font-medium text-slate-950 dark:text-slate-100' : ''
+                  }`}
+                >
+                  {renderInlineCellText(row[cIdx] ?? '')}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   )
 }

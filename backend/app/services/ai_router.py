@@ -2102,6 +2102,12 @@ def _strip_bullets(story: str) -> str:
         if not stripped:
             cleaned_lines.append("")
             continue
+        # Preservar tablas Markdown intactas (cabecera, separador y filas con |)
+        if "|" in stripped and (
+            stripped.startswith("|") or stripped.count("|") >= 2 or re.match(r"^\s*:?-{2,}:?\s*\|", stripped)
+        ):
+            cleaned_lines.append(stripped)
+            continue
         s = re.sub(r"^[-*•]\s+", "", stripped)
         s = re.sub(r"^\d+[.)]\s+", "", s)
         cleaned_lines.append(s)
@@ -2314,8 +2320,15 @@ def regenerate_story_with_ai(
             "\n- MODO `language_studio` ACTIVO (Ingles universitario): Escribe la explicacion en espanol claro y "
             "conversado marcando las **reglas gramaticales y de vocabulario clave en `**negrita**`**, explicando las "
             "estructuras **afirmativa, negativa e interrogativa**, las **trampas tipicas de hispanohablantes** y "
-            "**ejemplos concretos en ingles** claramente diferenciados (en un bloque ```en ... ``` y/o entre comillas "
-            "con traduccion breve entre parentesis). Cubre explicitamente todo el vocabulario y gramatica evaluados."
+            "**ejemplos concretos en ingles** claramente diferenciados (en un bloque ```en ... ```). "
+            "OBLIGATORIO incluir **1 tabla Markdown visual compacta** (3 a 5 columnas, 3 a 6 filas, separada con "
+            "lineas en blanco antes y despues) que ordene visualmente las formas clave en vez de meter largas listas "
+            "de conjugaciones entre parentesis en la prosa — elige el formato mas util al tema: "
+            "`| Pronombre | Afirmativo | Negativo | Pregunta |` (para To be / Present Simple / Have got), "
+            "`| Cuantificador | Tipo | Contexto (+ / - / ?) | Ejemplo |` (para Quantifiers), "
+            "`| Forma | Singular / Incontable | Plural | Ejemplo |` (para There is/are), o "
+            "`| Expresion / Regla | Cuando se usa | Ejemplo | Trampa ES -> EN |` (para preposiciones, posesivos o vocabulario). "
+            "Cubre explicitamente todo el vocabulario y gramatica evaluados."
         )
     elif is_code_lab:
         code_lab_story_rule = (
@@ -2772,12 +2785,19 @@ def regenerate_questions_with_ai(
                 extra_orig = _build_extra_fallback_source(len(target_items))
                 target_items.append((extra_orig, {}))
 
+        seen_qids: set[str] = set()
         for idx, (orig, ai_item) in enumerate(target_items):
-            qid = str(orig.get("id") or ai_item.get("id") or f"q{idx+1}")
+            qid = str(orig.get("id") or ai_item.get("id") or f"q{idx+1}").strip() or f"q{idx+1}"
             if expand_mode and orig.get("id"):
-                qid = str(orig["id"])
+                qid = str(orig["id"]).strip() or f"q{idx+1}"
             elif expand_mode:
                 qid = f"q{idx+1}"
+            if qid in seen_qids:
+                suffix = idx + 1
+                while f"q{suffix}" in seen_qids:
+                    suffix += 1
+                qid = f"q{suffix}"
+            seen_qids.add(qid)
 
             if expand_mode and ai_item.get("rubric_points"):
                 pts = [str(p).strip() for p in (ai_item.get("rubric_points") or []) if str(p).strip()]

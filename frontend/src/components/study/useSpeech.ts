@@ -16,6 +16,11 @@ export interface StorySentence {
   words: StoryWord[]
 }
 
+export interface StoryTable {
+  headers: string[]
+  rows: string[][]
+}
+
 export type StoryBlock =
   | {
       type: 'paragraph'
@@ -27,6 +32,46 @@ export type StoryBlock =
       language: string
       code: string
     }
+  | {
+      type: 'table'
+      headers: string[]
+      rows: string[][]
+    }
+
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/
+
+function parseTableRowCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split('|').map((c) => c.trim())
+}
+
+/** Extrae todas las tablas Markdown (con o sin pipes exteriores) desde un texto. */
+export function extractMarkdownTables(rawText: string): StoryTable[] {
+  const withoutFences = rawText.replace(/```[\s\S]*?```/g, '\n')
+  const lines = withoutFences.split('\n')
+  const tables: StoryTable[] = []
+  let i = 0
+  while (i < lines.length) {
+    if (i + 1 < lines.length && lines[i].includes('|') && TABLE_SEP_RE.test(lines[i + 1])) {
+      const headers = parseTableRowCells(lines[i])
+      i += 2
+      const rows: string[][] = []
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim().length > 0) {
+        const cells = parseTableRowCells(lines[i])
+        if (cells.some((c) => c.length > 0)) {
+          rows.push(cells)
+        }
+        i += 1
+      }
+      if (headers.length >= 2 && rows.length >= 1) {
+        tables.push({ headers, rows })
+      }
+      continue
+    }
+    i += 1
+  }
+  return tables
+}
 
 function cleanSentenceDisplayText(sText: string): string {
   return sText
@@ -93,8 +138,8 @@ export function splitStoryParagraphSentences(rawText: string): {
   let globalWordIndex = 0
   let paragraphCounter = 0
 
-  const addProseChunk = (proseChunk: string) => {
-    const rawParagraphs = proseChunk
+  const addPlainParagraphs = (chunk: string) => {
+    const rawParagraphs = chunk
       .split(/\n{2,}/)
       .map((p) => p.trim())
       .filter(Boolean)
@@ -132,6 +177,39 @@ export function splitStoryParagraphSentences(rawText: string): {
         paragraphIndex,
         sentences: pSentences,
       })
+    }
+  }
+
+  const addProseChunk = (proseChunk: string) => {
+    const lines = proseChunk.split('\n')
+    let buf: string[] = []
+    let i = 0
+    while (i < lines.length) {
+      if (i + 1 < lines.length && lines[i].includes('|') && TABLE_SEP_RE.test(lines[i + 1])) {
+        if (buf.length > 0) {
+          addPlainParagraphs(buf.join('\n'))
+          buf = []
+        }
+        const headers = parseTableRowCells(lines[i])
+        i += 2
+        const rows: string[][] = []
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim().length > 0) {
+          const cells = parseTableRowCells(lines[i])
+          if (cells.some((c) => c.length > 0)) {
+            rows.push(cells)
+          }
+          i += 1
+        }
+        if (headers.length >= 2 && rows.length >= 1) {
+          blocks.push({ type: 'table', headers, rows })
+        }
+        continue
+      }
+      buf.push(lines[i])
+      i += 1
+    }
+    if (buf.length > 0) {
+      addPlainParagraphs(buf.join('\n'))
     }
   }
 

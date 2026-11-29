@@ -47,13 +47,37 @@ class TtsSynthesisError(RuntimeError):
     """Error al sintetizar audio con edge-tts."""
 
 
+def _strip_markdown_tables(text: str) -> str:
+    """Elimina bloques de tablas Markdown (con o sin pipes exteriores) para que el TTS no lea sintaxis."""
+    lines = text.splitlines()
+    out: list[str] = []
+    sep_re = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+    i = 0
+    while i < len(lines):
+        # Detecta cabecera seguida de separador |---|---|
+        if (
+            i + 1 < len(lines)
+            and "|" in lines[i]
+            and sep_re.match(lines[i + 1])
+        ):
+            i += 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                i += 1
+            out.append("")
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
 def strip_code_blocks_and_markdown_for_tts(text: str) -> str:
-    """Elimina bloques cercados ```...``` y marcadores ** y ` para que TTS sintetice solo la prosa."""
+    """Elimina bloques cercados ```...```, tablas Markdown y marcadores ** y ` para que TTS sintetice solo la prosa."""
     if not text:
         return ""
     without_fences = re.sub(r"```[\s\S]*?```", "\n\n", text)
     without_fences = re.sub(r"```[\s\S]*$", "", without_fences)
-    without_md = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", without_fences)
+    without_tables = _strip_markdown_tables(without_fences)
+    without_md = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", without_tables)
     without_md = without_md.replace("**", "")
     without_md = re.sub(r"`([^`\n]+)`", r"\1", without_md)
     without_md = without_md.replace("`", "")

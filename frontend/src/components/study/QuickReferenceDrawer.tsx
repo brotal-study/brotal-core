@@ -11,6 +11,8 @@ import {
   X,
 } from 'lucide-react'
 import type { PackNode } from '../../api/study'
+import { StoryTableCard } from './StoryTab'
+import { extractMarkdownTables } from './useSpeech'
 
 interface Props {
   open: boolean
@@ -174,6 +176,7 @@ export default function QuickReferenceDrawer({
                 const isExpanded = Boolean(expandedIds[parent.id])
                 const chips = extractKeyConceptChips(parent.story_script || '')
                 const codeBlocks = extractCodeBlocks(parent.story_script || '')
+                const tables = extractMarkdownTables(parent.story_script || '')
                 const askingConfirm = confirmNodeId === parent.id
 
                 return (
@@ -225,6 +228,19 @@ export default function QuickReferenceDrawer({
                                 </span>
                               ))}
                             </div>
+                          </div>
+                        )}
+
+                        {tables.length > 0 && (
+                          <div className="flex flex-col gap-2">
+                            {tables.map((tbl, tIdx) => (
+                              <StoryTableCard
+                                key={tIdx}
+                                headers={tbl.headers}
+                                rows={tbl.rows}
+                                accentTone="teal"
+                              />
+                            ))}
                           </div>
                         )}
 

@@ -6,28 +6,32 @@ export interface ProgressStage {
 }
 
 /**
- * Progreso asintotico suave (8% -> 94%) para llamadas de IA/red sin SSE real,
- * con etiquetas por etapa y avance continuo para evitar sensacion de congelamiento.
+ * Progreso asintotico suave (8% -> 95%) con tiempo transcurrido y texto vivo
+ * para llamadas de IA/red sin SSE real. Nunca se queda congelado en una etapa vieja.
  */
 export function useTimedProgress(
   active: boolean,
   stages: readonly ProgressStage[],
   expectedMs = 8000,
-): { pct: number; label: string } {
+): { pct: number; label: string; elapsedSec: number } {
   const [pct, setPct] = useState(0)
+  const [elapsedSec, setElapsedSec] = useState(0)
 
   useEffect(() => {
     if (!active) {
       setPct(0)
+      setElapsedSec(0)
       return
     }
     const startedAt = Date.now()
     setPct(8)
+    setElapsedSec(0)
 
-    const tau = Math.max(1200, expectedMs * 0.48)
+    const tau = Math.max(1200, expectedMs * 0.5)
     const id = window.setInterval(() => {
       const elapsed = Date.now() - startedAt
-      const next = Math.min(94, Math.max(8, Math.round(8 + 86 * (1 - Math.exp(-elapsed / tau)))))
+      setElapsedSec(Math.floor(elapsed / 1000))
+      const next = Math.min(95, Math.max(8, Math.round(8 + 87 * (1 - Math.exp(-elapsed / tau)))))
       setPct((prev) => Math.max(prev, next))
     }, 180)
 
@@ -40,8 +44,11 @@ export function useTimedProgress(
       label = st.label
     }
   }
+  if (active && pct >= 92 && elapsedSec * 1000 >= expectedMs) {
+    label = 'Casi listo, esperando respuesta del servidor...'
+  }
 
-  return { pct, label }
+  return { pct, label, elapsedSec }
 }
 
 export function ProgressRing({
@@ -53,7 +60,7 @@ export function ProgressRing({
   size?: number
   className?: string
 }) {
-  const clamped = Math.max(4, Math.min(100, Math.round(pct)))
+  const clamped = Math.max(6, Math.min(100, Math.round(pct)))
   const strokeWidth = size <= 14 ? 2.2 : 2.5
   const radius = (size - strokeWidth) / 2
   const circumference = 2 * Math.PI * radius
@@ -65,7 +72,7 @@ export function ProgressRing({
       height={size}
       viewBox={`0 0 ${size} ${size}`}
       aria-hidden="true"
-      className={`shrink-0 -rotate-90 ${className}`}
+      className={`shrink-0 -rotate-90 ${clamped >= 90 ? 'animate-pulse' : ''} ${className}`}
     >
       <circle
         cx={size / 2}
@@ -95,17 +102,19 @@ export function ProgressRing({
 export function ProgressBar({
   pct,
   label,
+  elapsedSec,
   compact = false,
   tone = 'indigo',
   className = '',
 }: {
   pct: number
   label?: string
+  elapsedSec?: number
   compact?: boolean
   tone?: 'indigo' | 'emerald'
   className?: string
 }) {
-  const clamped = Math.max(4, Math.min(100, Math.round(pct)))
+  const clamped = Math.max(6, Math.min(100, Math.round(pct)))
   const barColor =
     tone === 'emerald'
       ? 'bg-emerald-600 dark:bg-emerald-500'
@@ -130,13 +139,16 @@ export function ProgressBar({
         </span>
         <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-indigo-700 dark:text-indigo-300">
           {clamped}%
+          {typeof elapsedSec === 'number' && elapsedSec >= 3 ? ` · ${elapsedSec}s` : ''}
         </span>
       </div>
       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/80 dark:bg-indigo-900/70">
         <div
-          className={`h-full rounded-full transition-all duration-300 ease-out ${barColor}`}
+          className={`relative h-full overflow-hidden rounded-full transition-all duration-300 ease-out ${barColor}`}
           style={{ width: `${clamped}%` }}
-        />
+        >
+          <span className="absolute inset-0 animate-pulse bg-white/25" />
+        </div>
       </div>
     </div>
   )
