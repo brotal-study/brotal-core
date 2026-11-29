@@ -1753,6 +1753,9 @@ def build_prompt_reviews_and_routing(
             status = "passed"
         elif status == "passed" and (code_fixes or covered_count < len(q_keys)):
             status = "partial" if covered_count > 0 or code_fixes else "failed"
+        elif status == "failed" and len(q_keys) > 0 and covered_count == len(q_keys):
+            # Nunca mostrar "Por corregir (2/2 criterios)": si todos los criterios estan cubiertos, es partial o passed
+            status = "partial" if code_fixes else "passed"
 
         ref_interactive_sol = _interactive_reference_solution(ct, interaction_data)
 
@@ -1935,6 +1938,12 @@ def evaluate_with_ai(
             "y entrega una respuesta modelo natural y completa en ingles en `corrected_solution` cuando haya mejoras o errores.\n"
             "- Escribe `diagnosis`, `imprecisions`, `routing_suggestion` y `re_explanation` en espanol claro con los ejemplos "
             "puntuales corregidos en ingles.\n"
+            "- PROHIBIDO ABSOLUTO incluir bloques de codigo de programacion (`java`, `python`, `sql`, `c`, `String`, etc.) "
+            "en `re_explanation`, `code_fixes` o `corrected_solution`.\n"
+            "- COHERENCIA RUBRICA <-> ESTADO Y CREDITO PARCIAL JUSTO: Si un criterio NO se cumplio, NO lo pongas en "
+            "`covered_points` (nunca devuelvas `status: \"failed\"` si marcaste todos los criterios de esa pregunta en "
+            "`covered_points`). Otorga credito parcial justo: un typo menor (ej. `every days` cuando si corrigio `go -> goes`) "
+            "es `partial`, NO `failed` ni 0 puntos.\n"
         )
     elif has_code_challenge:
         senior_dev_rules = (
@@ -1956,6 +1965,56 @@ def evaluate_with_ai(
             "bloque de codigo Markdown limpio (ej. ```java ... ``` o ```sql ... ```) mostrando la correccion o guia.\n"
         )
 
+    json_example = (
+        "{\n"
+        '  "score": 7.5,\n'
+        '  "covered_points": ["q1::0", "q1::1"],\n'
+        '  "imprecisions": ["En q1: sobra la -s en every day (es singular)."],\n'
+        '  "re_explanation": "Breve re-explicacion conversada en espanol con ejemplos en ingles (solo si score < 7.0, vacio si >= 7.0; SIN bloques de codigo de programacion)",\n'
+        '  "routing_suggestion": "Reintenta este nodo reforzando tercera persona singular (-s/-es) antes de avanzar.",\n'
+        '  "prompt_reviews": [\n'
+        "    {\n"
+        '      "prompt_id": "q1",\n'
+        '      "status": "partial",\n'
+        '      "diagnosis": "Corregiste bien go -> goes, pero agregaste plural innecesario en every day.",\n'
+        '      "code_fixes": [\n'
+        "        {\n"
+        '          "broken_snippet": "He goes to school every days.",\n'
+        '          "fixed_snippet": "He goes to school every day.",\n'
+        '          "why": "Este cambio corrige every day, que siempre va en singular en ingles."\n'
+        "        }\n"
+        "      ],\n"
+        '      "corrected_solution": "He goes to school every day."\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+        if has_language_challenge
+        else (
+            "{\n"
+            '  "score": 7.5,\n'
+            '  "covered_points": ["q1::0", "q1::1"],\n'
+            '  "imprecisions": ["En linea X: falta validar null / usar equals() en vez de =="],\n'
+            '  "re_explanation": "Breve re-explicacion conversada y bloque de codigo Markdown si aplica (solo si score < 7.0, vacio si >= 7.0)",\n'
+            '  "routing_suggestion": "Reintenta este nodo corrigiendo la comparacion de Strings antes de avanzar.",\n'
+            '  "prompt_reviews": [\n'
+            "    {\n"
+            '      "prompt_id": "q1",\n'
+            '      "status": "partial",\n'
+            '      "diagnosis": "Identificaste el flujo general pero mantuviste la comparacion por referencia.",\n'
+            '      "code_fixes": [\n'
+            "        {\n"
+            '          "broken_snippet": "if (actual == codigo)",\n'
+            '          "fixed_snippet": "if (codigo != null && codigo.equals(actual))",\n'
+            '          "why": "Este cambio permite comparar el contenido de los Strings por valor y evita NullPointerException."\n'
+            "        }\n"
+            "      ],\n"
+            '      "corrected_solution": "public boolean validar(...) {\\n    ...\\n}"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+    )
+
     system_prompt = (
         "Eres el Evaluador Socratico de Brotal. Evaluas respuestas a ciegas de un estudiante universitario "
         "con rigor del 1.0 al 10.0 (7.0 o mas aprueba). No regales puntos si la respuesta es vaga o vacia.\n"
@@ -1970,28 +2029,7 @@ def evaluate_with_ai(
         "- NUNCA incluyas claves internas como `q1::0` o `q2::1` en los textos visibles de `imprecisions`, `diagnosis` ni `re_explanation`."
         f"{senior_dev_rules}\n"
         "Responde UNICAMENTE un objeto JSON valido con esta estructura exacta:\n"
-        "{\n"
-        '  "score": 7.5,\n'
-        '  "covered_points": ["q1::0", "q1::1"],\n'
-        '  "imprecisions": ["En linea X: falta validar null / usar equals() en vez de =="],\n'
-        '  "re_explanation": "Breve re-explicacion conversada y bloque de codigo Markdown si aplica (solo si score < 7.0, vacio si >= 7.0)",\n'
-        '  "routing_suggestion": "Reintenta este nodo corrigiendo la comparacion de Strings antes de avanzar.",\n'
-        '  "prompt_reviews": [\n'
-        "    {\n"
-        '      "prompt_id": "q1",\n'
-        '      "status": "partial",\n'
-        '      "diagnosis": "Identificaste el flujo general pero mantuviste la comparacion por referencia.",\n'
-        '      "code_fixes": [\n'
-        "        {\n"
-        '          "broken_snippet": "if (actual == codigo)",\n'
-        '          "fixed_snippet": "if (codigo != null && codigo.equals(actual))",\n'
-        '          "why": "Este cambio permite comparar el contenido de los Strings por valor y evita NullPointerException."\n'
-        "        }\n"
-        "      ],\n"
-        '      "corrected_solution": "public boolean validar(...) {\\n    ...\\n}"\n'
-        "    }\n"
-        "  ]\n"
-        "}"
+        f"{json_example}"
     )
     user_prompt = json.dumps(
         {
@@ -2044,6 +2082,14 @@ def evaluate_with_ai(
         score = 10.0
 
     re_exp_raw = str(parsed.get("re_explanation") or "").strip()
+    if has_language_challenge and re_exp_raw:
+        # Eliminar cualquier bloque de codigo de programacion que el LLM haya colado en ingles
+        re_exp_raw = re.sub(
+            r"```(?:java|python|py|sql|c|cpp|c\+\+|js|javascript|ts|typescript)\b[\s\S]*?```",
+            "",
+            re_exp_raw,
+            flags=re.IGNORECASE,
+        ).strip()
     re_explanation = re_exp_raw if (score < 7.0 and re_exp_raw) else None
 
     if score < 7.0 and not re_explanation:
