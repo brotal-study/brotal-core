@@ -3371,3 +3371,43 @@ def test_phrase_tts_supports_voice_role_teacher_and_partner(
     )
     assert r_partner_cached.status_code == 200
     assert len(calls) == 2
+
+
+def test_dictation_question_never_leaks_audio_text() -> None:
+    """Regresion v1.3.1: un dictado nunca debe revelar audio_text en el enunciado `question`."""
+    from app.services.ai_router import (
+        DEFAULT_DICTATION_QUESTION,
+        sanitize_dictation_question,
+    )
+    from app.services.ingest import _normalize_prompt_item
+
+    spoiled = "Escucha y transcribe: 'There isn't any milk in the fridge.'"
+    cleaned = sanitize_dictation_question(spoiled, "There isn't any milk in the fridge.")
+    assert cleaned == DEFAULT_DICTATION_QUESTION
+    assert "milk" not in cleaned.lower()
+
+    safe = "Escucha el audio sobre tu rutina diaria y escribe la frase en inglés."
+    assert sanitize_dictation_question(safe, "I usually wake up at seven.") == safe
+
+    normalized = _normalize_prompt_item(
+        {
+            "id": "q1",
+            "question": spoiled,
+            "challenge_type": "dictation",
+            "language": "en",
+            "rubric_points": ["Uso de any", "Contracción negativa"],
+            "interaction_data": {
+                "audio_text": "There isn't any milk in the fridge.",
+                "accent": "us",
+                "hint_es": "Presta atención a la negación.",
+            },
+        },
+        p_idx=1,
+        node_title="Food & Quantifiers",
+        nid="T4",
+        engine_type="language_studio",
+        default_language="en",
+    )
+    assert normalized["question"] == DEFAULT_DICTATION_QUESTION
+    assert "fridge" not in normalized["question"].lower()
+    assert normalized["interaction_data"]["audio_text"] == "There isn't any milk in the fridge."

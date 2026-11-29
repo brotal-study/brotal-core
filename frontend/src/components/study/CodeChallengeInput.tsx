@@ -15,7 +15,6 @@ import {
   Languages,
   LayoutGrid,
   Lightbulb,
-  Loader2,
   Mic,
   MicOff,
   PenLine,
@@ -25,6 +24,7 @@ import {
   Terminal,
   Volume2,
 } from 'lucide-react'
+import { ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import {
   fetchPhraseTtsBlob,
   SttApiError,
@@ -377,6 +377,35 @@ function buildGuidedHint(challengeType: ChallengeType, rubricPoints: string[]): 
   )
 }
 
+const DEFAULT_DICTATION_QUESTION =
+  'Escucha el audio en inglés y transcribe exactamente lo que oyes (en inglés).'
+
+/** Evita que un enunciado de dictado filtre la frase respuesta (`audio_text`). */
+export function sanitizeDictationQuestion(question: string, audioText?: string | null): string {
+  const q = (question || '').trim()
+  const audio = (audioText || '').trim()
+  if (!q) return DEFAULT_DICTATION_QUESTION
+
+  const normQ = q.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
+  const normA = audio.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
+
+  if (normA && normQ.includes(normA)) {
+    return DEFAULT_DICTATION_QUESTION
+  }
+  const words = normA.split(' ').filter(Boolean)
+  if (words.length >= 3 && normQ.includes(words.slice(0, 3).join(' '))) {
+    return DEFAULT_DICTATION_QUESTION
+  }
+  const quoted = q.match(/['"«»“”]([^'"«»“”]{8,})['"«»“”]/)
+  if (quoted && quoted[1].trim().split(/\s+/).length >= 3) {
+    return DEFAULT_DICTATION_QUESTION
+  }
+  return q
+}
+
+const TTS_MINI_STAGES = [{ atPct: 0, label: 'Generando audio...' }] as const
+const STT_MINI_STAGES = [{ atPct: 0, label: 'Transcribiendo...' }] as const
+
 export default function CodeChallengeInput({
   prompt,
   index,
@@ -390,10 +419,22 @@ export default function CodeChallengeInput({
 }: Props) {
   const theme = useAppStore((s) => s.theme)
   const challengeType: ChallengeType = (prompt.challenge_type ?? 'concept') as ChallengeType
-  const { question: cleanQuestion, starterCode } = useMemo(
-    () => sanitizeCodePrompt(prompt.question, prompt.starter_code, prompt.language),
-    [prompt.question, prompt.starter_code, prompt.language],
-  )
+  const rawDictationAudio =
+    challengeType === 'dictation' &&
+    prompt.interaction_data &&
+    typeof prompt.interaction_data.audio_text === 'string'
+      ? prompt.interaction_data.audio_text
+      : ''
+  const { question: cleanQuestion, starterCode } = useMemo(() => {
+    const res = sanitizeCodePrompt(prompt.question, prompt.starter_code, prompt.language)
+    if (challengeType === 'dictation') {
+      return {
+        question: sanitizeDictationQuestion(res.question, rawDictationAudio),
+        starterCode: res.starterCode,
+      }
+    }
+    return res
+  }, [prompt.question, prompt.starter_code, prompt.language, challengeType, rawDictationAudio])
   const langLabel = (prompt.language && prompt.language !== 'text' ? prompt.language : 'java').toUpperCase()
 
   const extensions = useMemo(() => getLanguageExtension(prompt.language), [prompt.language])
@@ -411,6 +452,8 @@ export default function CodeChallengeInput({
   const [textRevealed, setTextRevealed] = useState(false)
   const [dictating, setDictating] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
+  const ttsProgress = useTimedProgress(loadingTts, TTS_MINI_STAGES, 3200)
+  const sttProgress = useTimedProgress(transcribing, STT_MINI_STAGES, 3200)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [micNotice, setMicNotice] = useState<string | null>(null)
 
@@ -916,14 +959,14 @@ export default function CodeChallengeInput({
               className="inline-flex items-center gap-1 rounded border border-teal-300 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-900 hover:bg-teal-100 dark:border-teal-700 dark:bg-teal-950/50 dark:text-teal-200 dark:hover:bg-teal-900/60"
             >
               {loadingTts ? (
-                <Loader2 size={12} className="animate-spin" />
+                <ProgressRing pct={ttsProgress.pct} size={12} />
               ) : playingTts ? (
                 <Square size={11} />
               ) : (
                 <Volume2 size={12} />
               )}
               {loadingTts
-                ? 'Generando...'
+                ? `Audio ${ttsProgress.pct}%`
                 : playingTts
                   ? 'Detener'
                   : hideQuestionInitially
@@ -958,14 +1001,14 @@ export default function CodeChallengeInput({
                 }`}
               >
                 {transcribing ? (
-                  <Loader2 size={12} className="animate-spin" />
+                  <ProgressRing pct={sttProgress.pct} size={12} />
                 ) : dictating ? (
                   <MicOff size={12} />
                 ) : (
                   <Mic size={12} />
                 )}
                 {transcribing
-                  ? 'Transcribiendo...'
+                  ? `Transcribiendo ${sttProgress.pct}%`
                   : dictating
                     ? `Detener (${recordingSeconds}s)`
                     : 'Dictar respuesta'}

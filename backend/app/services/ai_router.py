@@ -465,6 +465,38 @@ def normalize_language_interaction_data(
     return raw if raw else None
 
 
+DEFAULT_DICTATION_QUESTION = "Escucha el audio en inglés y transcribe exactamente lo que oyes (en inglés)."
+
+
+def sanitize_dictation_question(question: str, audio_text: str) -> str:
+    """Evita que un enunciado de dictado filtre la respuesta (`audio_text`) o confunda con traducción."""
+    q = (question or "").strip()
+    audio = (audio_text or "").strip()
+    if not q:
+        return DEFAULT_DICTATION_QUESTION
+
+    norm_q = re.sub(r"[^a-z0-9\s]", " ", q.lower())
+    norm_q = re.sub(r"\s+", " ", norm_q).strip()
+    norm_a = re.sub(r"[^a-z0-9\s]", " ", audio.lower())
+    norm_a = re.sub(r"\s+", " ", norm_a).strip()
+
+    if norm_a and norm_a in norm_q:
+        return DEFAULT_DICTATION_QUESTION
+
+    audio_words = norm_a.split()
+    if len(audio_words) >= 3:
+        prefix = " ".join(audio_words[:3])
+        if prefix in norm_q:
+            return DEFAULT_DICTATION_QUESTION
+
+    # Si incluye una oración entrecomillada (>= 3 palabras), casi seguro es spoiler del dictado
+    for match in re.finditer(r"['\"«»“”]([^'\"«»“”]{8,})['\"«»“”]", q):
+        if len(match.group(1).split()) >= 3:
+            return DEFAULT_DICTATION_QUESTION
+
+    return q
+
+
 class AiProviderError(RuntimeError):
     """Error al invocar un proveedor de IA o cuando ninguno esta disponible."""
 
@@ -2707,6 +2739,8 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx,
             )
+            if ct == "dictation" and isinstance(interaction_data, dict):
+                clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
 
             updated.append(
                 {
@@ -2884,6 +2918,8 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx + 1,
             )
+            if ct == "dictation" and isinstance(interaction_data, dict):
+                clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
             updated_fallback.append(
                 {
                     "id": qid,

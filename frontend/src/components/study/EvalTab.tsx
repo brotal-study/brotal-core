@@ -58,10 +58,12 @@ import type { QuestionStyle } from '../../api/curriculum'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
 import MarkdownView from '../common/MarkdownView'
+import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import CodeChallengeInput, {
   getLanguageExtension,
   isInteractiveLanguageChallenge,
   sanitizeCodePrompt,
+  sanitizeDictationQuestion,
   type SupportLevel,
 } from './CodeChallengeInput'
 import { formatRemaining, useNow } from './studyUtils'
@@ -342,6 +344,19 @@ function DictationComparisonCard({
   )
 }
 
+const EVAL_STAGES = [
+  { atPct: 0, label: 'Enviando respuestas al Tutor IA...' },
+  { atPct: 28, label: 'Verificando criterios de rúbrica y precisión...' },
+  { atPct: 62, label: 'Generando diagnóstico y correcciones puntuales...' },
+  { atPct: 84, label: 'Calculando nota final (7/10)...' },
+] as const
+
+const REGEN_QUESTIONS_STAGES = [
+  { atPct: 0, label: 'Analizando rúbrica y objetivos del nodo...' },
+  { atPct: 35, label: 'Formulando nuevos ejercicios y retos...' },
+  { atPct: 72, label: 'Validando formatos interactivos...' },
+] as const
+
 export default function EvalTab({
   courseId,
   engineType,
@@ -376,6 +391,8 @@ export default function EvalTab({
   const [result, setResult] = useState<EvaluateResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const [regeneratingQuestions, setRegeneratingQuestions] = useState(false)
+  const evalProgress = useTimedProgress(busy, EVAL_STAGES, 9000)
+  const regenProgress = useTimedProgress(regeneratingQuestions, REGEN_QUESTIONS_STAGES, 8000)
   const [supportLevel, setSupportLevel] = useState<SupportLevel>(() =>
     progress.mastery_level === 0 ? 'guided' : progress.mastery_level === 1 ? 'transition' : 'exam',
   )
@@ -568,15 +585,7 @@ export default function EvalTab({
       )}
 
       {regeneratingQuestions && (
-        <div
-          role="status"
-          className="flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-200"
-        >
-          <Loader2 size={14} className="shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-          <span>
-            Formulando nuevas preguntas socráticas aplicadas para evaluar los mismos criterios de este nodo...
-          </span>
-        </div>
+        <ProgressBar pct={regenProgress.pct} label={regenProgress.label} />
       )}
 
       {phase === 'answering' && (
@@ -632,15 +641,7 @@ export default function EvalTab({
           ))}
 
           {busy && (
-            <div
-              role="status"
-              className="flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-200"
-            >
-              <Loader2 size={14} className="shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-              <span>
-                Evaluando tus respuestas a ciegas con el Tutor Socrático (verificando puntos de rúbrica e imprecisiones)...
-              </span>
-            </div>
+            <ProgressBar pct={evalProgress.pct} label={evalProgress.label} />
           )}
 
           <div className="flex flex-wrap items-center gap-2">
@@ -650,8 +651,8 @@ export default function EvalTab({
               onClick={evaluateWithAi}
               className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
             >
-              {busy ? <Loader2 size={15} className="animate-spin" /> : <Cpu size={15} />}
-              {busy ? 'Evaluando respuestas...' : 'Evaluar con Tutor IA (7/10)'}
+              {busy ? <ProgressRing pct={evalProgress.pct} size={15} /> : <Cpu size={15} />}
+              {busy ? `Evaluando ${evalProgress.pct}%` : 'Evaluar con Tutor IA (7/10)'}
             </button>
             <button
               type="button"
@@ -674,11 +675,20 @@ export default function EvalTab({
             </span>
           </div>
           {order.map((q) => {
-            const { question: cleanQ } = sanitizeCodePrompt(
+            const { question: rawCleanQ } = sanitizeCodePrompt(
               q.question,
               q.starter_code,
               q.language,
             )
+            const cleanQ =
+              q.challenge_type === 'dictation'
+                ? sanitizeDictationQuestion(
+                    rawCleanQ,
+                    typeof q.interaction_data?.audio_text === 'string'
+                      ? q.interaction_data.audio_text
+                      : '',
+                  )
+                : rawCleanQ
             return (
               <fieldset
                 key={q.id}
@@ -1015,11 +1025,20 @@ function Result({
             {visiblePrompts.map(({ q, idx }) => {
               const rev = reviewsById.get(q.id)
               const st = getQuestionStatus(q)
-              const { question: cleanQuestion, starterCode: cleanStarter } = sanitizeCodePrompt(
+              const { question: rawCleanQuestion, starterCode: cleanStarter } = sanitizeCodePrompt(
                 q.question,
                 q.starter_code,
                 q.language,
               )
+              const cleanQuestion =
+                q.challenge_type === 'dictation'
+                  ? sanitizeDictationQuestion(
+                      rawCleanQuestion,
+                      typeof q.interaction_data?.audio_text === 'string'
+                        ? q.interaction_data.audio_text
+                        : '',
+                    )
+                  : rawCleanQuestion
               const studentAnswer = (answers[q.id] ?? '').trim()
               const ct = q.challenge_type ?? 'concept'
               const isCodeEditorChallenge = ct === 'debug' || ct === 'implement'

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
   Info,
-  Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -19,6 +18,7 @@ import {
 } from '../../api/study'
 import { useStudyStore } from '../../store/useStudyStore'
 import MarkdownView from '../common/MarkdownView'
+import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   open: boolean
@@ -102,6 +102,15 @@ export default function ChatDrawer({
   const [suggestedByMsg, setSuggestedByMsg] = useState<Record<number, SuggestedNode[]>>({})
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const chatProgress = useTimedProgress(
+    busy,
+    [
+      { atPct: 0, label: 'Buscando contexto en tus apuntes...' },
+      { atPct: 38, label: 'Redactando respuesta del Tutor IA...' },
+      { atPct: 76, label: 'Enlazando nodos relevantes...' },
+    ],
+    6500,
+  )
   const [width, setWidth] = useState<number>(() => readInitialChatWidth())
   const [expanded, setExpanded] = useState<boolean>(() => readInitialChatWidth() >= EXPANDED_CHAT_WIDTH - 24)
   const [isResizing, setIsResizing] = useState(false)
@@ -398,9 +407,8 @@ export default function ChatDrawer({
             )
           })}
           {busy && (
-            <div className="mr-6 inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/60">
-              <Loader2 size={13} className="animate-spin" />
-              Pensando respuesta socrática...
+            <div className="mr-6">
+              <ProgressBar pct={chatProgress.pct} label={chatProgress.label} compact />
             </div>
           )}
           {err && <p className="text-xs text-rose-600 dark:text-rose-400">{err}</p>}

@@ -39,6 +39,7 @@ import {
 } from '../../api/study'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
+import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 import { getLanguageExtension } from './CodeChallengeInput'
 import CinemaReelModal from './CinemaReelModal'
 import CodeScenePlayer, { STORYBOARD_VARIANT_META } from './CodeScenePlayer'
@@ -208,6 +209,15 @@ export default function StoryTab({
   const [serverTimings, setServerTimings] = useState<TtsSentenceTiming[]>([])
   const [serverWords, setServerWords] = useState<TtsWordTiming[]>([])
   const [regenerating, setRegenerating] = useState(false)
+  const regenProgress = useTimedProgress(
+    regenerating,
+    [
+      { atPct: 0, label: 'Analizando conceptos y enfoque seleccionado...' },
+      { atPct: 35, label: 'Redactando nueva explicación clara...' },
+      { atPct: 72, label: 'Ajustando ejemplos y términos clave...' },
+    ],
+    7500,
+  )
   const [quickQuestion, setQuickQuestion] = useState('')
   const [englishAccent, setEnglishAccent] = useState<TtsAccent>(() => {
     try {
@@ -682,15 +692,7 @@ export default function StoryTab({
       )}
 
       {regenerating && (
-        <div
-          role="status"
-          className="flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-200"
-        >
-          <Loader2 size={14} className="shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-          <span>
-            Redactando otra explicación (~200 palabras) con el estilo seleccionado...
-          </span>
-        </div>
+        <ProgressBar pct={regenProgress.pct} label={regenProgress.label} />
       )}
 
       {supportsCinemaReel && (

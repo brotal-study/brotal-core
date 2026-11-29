@@ -23,6 +23,7 @@ import {
   type ExamRouteResponse,
   type ExamRouteStep,
 } from '../../api/study'
+import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   open: boolean
@@ -64,6 +65,15 @@ export default function ExamRouteModal({
   const [route, setRoute] = useState<ExamRouteResponse | null>(null)
   const [loadingInitial, setLoadingInitial] = useState(false)
   const [generating, setGenerating] = useState(false)
+  const routeProgress = useTimedProgress(
+    generating,
+    [
+      { atPct: 0, label: 'Cruzando tu temario con los nodos del árbol...' },
+      { atPct: 35, label: 'Priorizando debilidades y horas disponibles...' },
+      { atPct: 72, label: 'Armando calendario día por día...' },
+    ],
+    8500,
+  )
   const [error, setError] = useState<string | null>(null)
   const [showForm, setShowForm] = useState(true)
 
@@ -329,19 +339,22 @@ export default function ExamRouteModal({
                   className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
                 >
                   {generating ? (
-                    <Loader2 size={14} className="animate-spin" />
+                    <ProgressRing pct={routeProgress.pct} size={14} />
                   ) : route ? (
                     <RefreshCw size={14} />
                   ) : (
                     <Sparkles size={14} />
                   )}
                   {generating
-                    ? 'Construyendo ruta...'
+                    ? `Construyendo ruta ${routeProgress.pct}%`
                     : route
                       ? 'Regenerar ruta con IA'
                       : 'Generar ruta de examen'}
                 </button>
               </div>
+              {generating && (
+                <ProgressBar pct={routeProgress.pct} label={routeProgress.label} compact />
+              )}
             </form>
           )}
 

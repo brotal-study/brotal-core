@@ -41,6 +41,7 @@ import {
   type TtsAccent,
   type TtsVoiceRole,
 } from '../../api/study'
+import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   courseId: string
@@ -184,6 +185,29 @@ export default function LanguageChatTab({
   const [busy, setBusy] = useState(false)
   const [initializing, setInitializing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [transcribing, setTranscribing] = useState(false)
+  const initProgress = useTimedProgress(
+    initializing,
+    [
+      { atPct: 0, label: 'Cargando escenario y contexto en inglés...' },
+      { atPct: 45, label: 'Preparando preguntas y misiones iniciales...' },
+      { atPct: 80, label: 'Abriendo sesión conversacional...' },
+    ],
+    6500,
+  )
+  const replyProgress = useTimedProgress(
+    busy && !initializing,
+    [
+      { atPct: 0, label: 'Analizando tu respuesta en inglés...' },
+      { atPct: 45, label: 'Formulando respuesta natural y corrección...' },
+    ],
+    5500,
+  )
+  const sttProgress = useTimedProgress(
+    transcribing,
+    [{ atPct: 0, label: 'Transcribiendo voz con Whisper...' }],
+    3000,
+  )
 
   const [speed, setSpeed] = useState<ChatSpeed>(0.95)
   const [accent, setAccent] = useState<TtsAccent>(() => readStoredAccent())
@@ -198,7 +222,6 @@ export default function LanguageChatTab({
   const [loadingAudioKey, setLoadingAudioKey] = useState<string | null>(null)
   const [playingAudioKey, setPlayingAudioKey] = useState<string | null>(null)
   const [dictating, setDictating] = useState(false)
-  const [transcribing, setTranscribing] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [micNotice, setMicNotice] = useState<string | null>(null)
 
@@ -1143,17 +1166,14 @@ export default function LanguageChatTab({
 
       {/* Loader Turno 0 */}
       {initializing && (
-        <div
-          role="status"
-          className="flex items-center gap-2.5 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-4 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/35 dark:text-indigo-200"
-        >
-          <Loader2 size={16} className="shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-          <span>
-            {isExamMode
-              ? 'Preparando el Simulacro Oral de 3 Partes (Profesora + Compañero) para este taller...'
-              : 'Preparando escenario de práctica y tus 3 misiones en inglés para este nodo...'}
-          </span>
-        </div>
+        <ProgressBar
+          pct={initProgress.pct}
+          label={
+            isExamMode
+              ? `Preparando Simulacro Oral de 3 Partes... (${initProgress.label})`
+              : initProgress.label
+          }
+        />
       )}
 
       {/* Error + reintentar */}
@@ -1335,9 +1355,8 @@ export default function LanguageChatTab({
           })}
 
           {busy && !initializing && (
-            <div className="inline-flex w-fit items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
-              <Loader2 size={13} className="animate-spin" />
-              Escribiendo respuesta en inglés...
+            <div className="max-w-sm">
+              <ProgressBar pct={replyProgress.pct} label={replyProgress.label} compact />
             </div>
           )}
 
@@ -1435,14 +1454,14 @@ export default function LanguageChatTab({
             }`}
           >
             {transcribing ? (
-              <Loader2 size={15} className="animate-spin" />
+              <ProgressRing pct={sttProgress.pct} size={15} />
             ) : dictating ? (
               <MicOff size={15} />
             ) : (
               <Mic size={15} />
             )}
             {transcribing
-              ? 'Transcribiendo...'
+              ? `Transcribiendo ${sttProgress.pct}%`
               : dictating
                 ? `Detener (${recordingSeconds}s)`
                 : 'Hablar'}

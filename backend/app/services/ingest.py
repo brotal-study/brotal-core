@@ -34,6 +34,7 @@ from app.services.ai_router import (
     normalize_language_interaction_data,
     question_style_instruction,
     sanitize_code_prompt,
+    sanitize_dictation_question,
 )
 from app.services.pack_manager import (
     append_nodes_to_course,
@@ -796,6 +797,10 @@ def _normalize_prompt_item(
         node_title=node_title,
         idx=max(0, p_idx - 1),
     )
+    if challenge_type == "dictation" and isinstance(interaction_data, dict):
+        clean_question = sanitize_dictation_question(
+            clean_question, str(interaction_data.get("audio_text") or "")
+        )
 
     return {
         "id": str(raw_prompt.get("id") or f"q{p_idx}"),
@@ -1720,7 +1725,8 @@ def _language_studio_architect_rules() -> str:
         "\"error_token\": \"token\"|null, \"correction\": \"forma natural\"|null}`.\n"
         "  4. `\"challenge_type\": \"dictation\"` (comprension auditiva y transcripcion con edge-tts): DEBE incluir "
         "`\"interaction_data\": {\"audio_text\": \"frase en ingles no vacia\", \"accent\": \"us\"|\"gb\"|\"au\", "
-        "\"hint_es\": \"breve instruccion en espanol\"}`.\n"
+        "\"hint_es\": \"breve instruccion en espanol\"}`. PROHIBIDO escribir `audio_text` ni la frase en ingles "
+        "dentro de `question` (solo indica escuchar y transcribir en ingles).\n"
         "  5. `\"fill_blank\"`, `\"translate\"` y `\"speaking_prompt\"` (`\"interaction_data\": null`): completar huecos con `___`, "
         "traducir 1-2 oraciones naturales al ingles y responder preguntas abiertas en 3-4 oraciones.\n"
     )
