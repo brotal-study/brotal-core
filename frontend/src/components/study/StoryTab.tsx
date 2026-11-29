@@ -1189,7 +1189,7 @@ function StoryCodeBlock({
         <ul className="flex flex-col gap-1.5 p-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100">
           {lines.map((ln, idx) => (
             <li key={idx} className="break-words">
-              {ln.replace(/^[-*•]\s*/, '')}
+              {renderInlineCellText(ln.replace(/^[-*•]\s*/, ''))}
             </li>
           ))}
         </ul>
