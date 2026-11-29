@@ -45,10 +45,14 @@ function parseTableRowCells(line: string): string[] {
   return trimmed.split('|').map((c) => c.trim())
 }
 
-/** Extrae todas las tablas Markdown (con o sin pipes exteriores) desde un texto. */
+/** Extrae todas las tablas Markdown (incluso si el LLM las encerró en ```en / ```markdown). */
 export function extractMarkdownTables(rawText: string): StoryTable[] {
-  const withoutFences = rawText.replace(/```[\s\S]*?```/g, '\n')
-  const lines = withoutFences.split('\n')
+  const unwrapped = rawText.replace(
+    /```(?:en|english|markdown|md|text|txt)?[ \t]*\n([\s\S]*?)```/gi,
+    '\n$1\n',
+  )
+  const withoutCodeFences = unwrapped.replace(/```[\s\S]*?```/g, '\n')
+  const lines = withoutCodeFences.split('\n')
   const tables: StoryTable[] = []
   let i = 0
   while (i < lines.length) {
@@ -220,14 +224,60 @@ export function splitStoryParagraphSentences(rawText: string): {
     if (match.index > lastIdx) {
       addProseChunk(rawText.slice(lastIdx, match.index))
     }
-    const language = (match[1] || 'java').trim().toLowerCase()
+    const rawLang = (match[1] || '').trim().toLowerCase()
+    const language = rawLang || 'java'
     const code = (match[2] || '').replace(/^\n+|\n+$/g, '')
     if (code.trim().length > 0) {
-      blocks.push({
-        type: 'code',
-        language,
-        code,
-      })
+      const canUnwrapTable =
+        rawLang === '' ||
+        rawLang === 'en' ||
+        rawLang === 'english' ||
+        rawLang === 'markdown' ||
+        rawLang === 'md' ||
+        rawLang === 'text' ||
+        rawLang === 'txt'
+      if (canUnwrapTable && code.includes('|') && code.split('\n').some((l) => TABLE_SEP_RE.test(l))) {
+        const fLines = code.split('\n')
+        let restBuf: string[] = []
+        let fi = 0
+        while (fi < fLines.length) {
+          if (
+            fi + 1 < fLines.length &&
+            fLines[fi].includes('|') &&
+            TABLE_SEP_RE.test(fLines[fi + 1])
+          ) {
+            const restText = restBuf.join('\n').trim()
+            if (restText) {
+              blocks.push({ type: 'code', language, code: restText })
+              restBuf = []
+            }
+            const headers = parseTableRowCells(fLines[fi])
+            fi += 2
+            const rows: string[][] = []
+            while (fi < fLines.length && fLines[fi].includes('|') && fLines[fi].trim().length > 0) {
+              const cells = parseTableRowCells(fLines[fi])
+              if (cells.some((c) => c.length > 0)) rows.push(cells)
+              fi += 1
+            }
+            if (headers.length >= 2 && rows.length >= 1) {
+              blocks.push({ type: 'table', headers, rows })
+            }
+            continue
+          }
+          restBuf.push(fLines[fi])
+          fi += 1
+        }
+        const tailRest = restBuf.join('\n').trim()
+        if (tailRest) {
+          blocks.push({ type: 'code', language, code: tailRest })
+        }
+      } else {
+        blocks.push({
+          type: 'code',
+          language,
+          code,
+        })
+      }
     }
     lastIdx = match.index + match[0].length
   }
