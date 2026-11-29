@@ -581,7 +581,7 @@ export default function EvalTab({
               title="Genera nuevas preguntas evaluando la misma rúbrica"
               className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              <RefreshCw size={12} className={regeneratingQuestions ? 'animate-spin' : ''} />
+              <RefreshCw size={12} />
               {regeneratingQuestions ? 'Generando preguntas...' : 'Nuevas preguntas (IA)'}
             </button>
           </div>
@@ -612,7 +612,7 @@ export default function EvalTab({
               title="Genera nuevas preguntas evaluando la misma rúbrica"
               className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              <RefreshCw size={12} className={regeneratingQuestions ? 'animate-spin' : ''} />
+              <RefreshCw size={12} />
               {regeneratingQuestions ? 'Generando preguntas...' : 'Nuevas preguntas (IA)'}
             </button>
           </div>

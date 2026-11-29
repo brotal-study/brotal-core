@@ -31,7 +31,7 @@ import {
   type ExamRouteResponse,
   type ExamRouteStep,
 } from '../../api/study'
-import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
+import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   open: boolean
@@ -514,14 +514,8 @@ export default function ExamRouteModal({
                       disabled={!hasDayCheckAnswer || dayCheckEvaluating}
                       className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
                     >
-                      {dayCheckEvaluating ? (
-                        <ProgressRing pct={dayCheckEvalProgress.pct} size={14} />
-                      ) : (
-                        <CheckCircle2 size={14} />
-                      )}
-                      {dayCheckEvaluating
-                        ? `Evaluando ${dayCheckEvalProgress.pct}%`
-                        : 'Entregar y evaluar control'}
+                      <CheckCircle2 size={14} />
+                      {dayCheckEvaluating ? 'Evaluando...' : 'Entregar y evaluar control'}
                     </button>
                   </div>
                 </form>
@@ -613,13 +607,9 @@ export default function ExamRouteModal({
                         onClick={() => void handleRequestExtraRound()}
                         className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
                       >
-                        {generatingExtraRound ? (
-                          <ProgressRing pct={extraRoundProgress.pct} size={14} />
-                        ) : (
-                          <Sparkles size={14} />
-                        )}
+                        <Sparkles size={14} />
                         {generatingExtraRound
-                          ? `Generando ronda extra ${extraRoundProgress.pct}%`
+                          ? 'Generando ronda extra...'
                           : 'Solicitar nueva ronda para hoy (pulir más)'}
                       </button>
                     )}
@@ -701,13 +691,7 @@ export default function ExamRouteModal({
                   disabled={generating}
                   className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
                 >
-                  {generating ? (
-                    <RefreshCw size={14} className="animate-spin" />
-                  ) : route ? (
-                    <RefreshCw size={14} />
-                  ) : (
-                    <Sparkles size={14} />
-                  )}
+                  {route ? <RefreshCw size={14} /> : <Sparkles size={14} />}
                   {generating
                     ? 'Construyendo ruta...'
                     : route

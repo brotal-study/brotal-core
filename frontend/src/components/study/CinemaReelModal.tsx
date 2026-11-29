@@ -6,7 +6,6 @@ import {
   Code2,
   Film,
   Layers,
-  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -1131,25 +1130,21 @@ export default function CinemaReelModal({
         {/* Cuerpo principal: Carga, Error o Escenario Editorial 16:9 */}
         {loading ? (
           <div className="relative z-10 flex min-h-[24rem] flex-1 flex-col items-center justify-center gap-5 px-6 py-10">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-indigo-400">
-              <Loader2 size={22} className="animate-spin" />
-            </div>
-
             <div className="w-full max-w-md text-center">
-              <div className="flex items-center justify-between gap-2 text-xs font-medium text-white/80">
-                <span className="truncate">
-                  {progress?.label?.trim() || defaultStageLabel(progress?.stage)}
-                </span>
-                <span className="font-mono font-semibold tabular-nums text-indigo-400">
-                  {clamp(displayPct, 0, 100)}%
-                </span>
+              <div className="text-xs font-medium text-white/80">
+                {progress?.label?.trim() || defaultStageLabel(progress?.stage)}
               </div>
 
-              <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div className="relative mt-3 h-5 w-full overflow-hidden rounded-full bg-white/10">
                 <div
-                  className="h-full rounded-full bg-indigo-400 transition-all duration-300 ease-out"
-                  style={{ width: `${clamp(displayPct, 4, 100)}%` }}
-                />
+                  className="relative h-full overflow-hidden rounded-full bg-indigo-500 transition-all duration-300 ease-out"
+                  style={{ width: `${clamp(displayPct, 6, 100)}%` }}
+                >
+                  <span className="absolute inset-0 animate-pulse bg-white/20" />
+                </div>
+                <span className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[11px] font-bold tabular-nums text-white drop-shadow-[0_1px_1px_rgba(0,0,0,0.45)]">
+                  {clamp(displayPct, 0, 100)}%
+                </span>
               </div>
 
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px]">

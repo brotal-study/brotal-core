@@ -11,7 +11,6 @@ import {
   GitBranch,
   HelpCircle,
   Layers,
-  Loader2,
   RefreshCw,
   Terminal,
   X,
@@ -227,25 +226,25 @@ export default function CodeScenePlayer({
         className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-3.5 text-slate-900 dark:border-indigo-800/70 dark:bg-indigo-950/30 dark:text-slate-100"
       >
         <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <Loader2
-              size={16}
-              className="shrink-0 animate-spin text-indigo-600 dark:text-indigo-400"
-            />
-            <span className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">
-              {label}
-            </span>
-          </div>
-          <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-indigo-700 dark:text-indigo-300">
-            {Math.min(100, Math.max(0, displayPct))}%
+          <span className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">
+            {label}
           </span>
         </div>
 
-        <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100 dark:bg-slate-800">
+        <div className="relative mt-2 h-5 w-full overflow-hidden rounded-full bg-indigo-100 dark:bg-slate-800">
           <div
-            className="h-full rounded-full bg-indigo-600 transition-all duration-300 ease-out dark:bg-indigo-400"
-            style={{ width: `${Math.min(100, Math.max(4, displayPct))}%` }}
-          />
+            className="relative h-full overflow-hidden rounded-full bg-indigo-600 transition-all duration-300 ease-out dark:bg-indigo-500"
+            style={{ width: `${Math.min(100, Math.max(6, displayPct))}%` }}
+          >
+            <span className="absolute inset-0 animate-pulse bg-white/20" />
+          </div>
+          <span
+            className={`pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[11px] font-bold tabular-nums drop-shadow-[0_1px_1px_rgba(0,0,0,0.35)] ${
+              displayPct >= 48 ? 'text-white' : 'text-indigo-950 dark:text-slate-100'
+            }`}
+          >
+            {Math.min(100, Math.max(0, displayPct))}%
+          </span>
         </div>
 
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
