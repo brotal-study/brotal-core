@@ -3782,3 +3782,330 @@ def test_v140_exam_route_day_check_generate_and_evaluate_offline(client: TestCli
     assert pass_body["score"] >= 7.0
     assert pass_body["recommend_extra_round"] is True
     assert pass_body["provider"] == "local_fallback"
+
+
+# ---------------- v1.5.0: Ingesta Multi-Pasada (Map-Reduce por bloques) ----------------
+
+
+def test_v150_group_chunks_into_batches_natural_order_small_and_max_batches() -> None:
+    from app.services.ingest import ExtractedChunk, _group_chunks_into_batches
+
+    # 1. Cargas pequenas no se parten innecesariamente y ordenan numericamente 1..12
+    shuffled_names = [f"unidad_{i:02d}.md" for i in [10, 2, 12, 1, 11, 3, 9, 4, 8, 5, 7, 6]]
+    small_chunks = [
+        ExtractedChunk(
+            source_file=fname,
+            section_title="Intro",
+            content=f"Resumen compacto de {fname} sobre redes y protocolos.",
+        )
+        for fname in shuffled_names
+    ]
+    small_batches = _group_chunks_into_batches(small_chunks, batch_max_chunks=55, batch_max_chars=34000, max_batches=6)
+    assert len(small_batches) == 1
+    assert [c.source_file for c in small_batches[0]] == [f"unidad_{i:02d}.md" for i in range(1, 13)]
+
+    # 2. Carga media-extensa (12 archivos x 8 chunks x ~1000 chars = ~96k chars) -> 3..4 lotes contiguos en orden natural
+    medium_chunks: list[ExtractedChunk] = []
+    for fname in shuffled_names:
+        for s_idx in range(1, 9):
+            medium_chunks.append(
+                ExtractedChunk(
+                    source_file=fname,
+                    section_title=f"Seccion {s_idx}",
+                    content=f"[{fname} S{s_idx}] " + ("Contenido tecnico de redes TCP/IP y enrutamiento. " * 20),
+                )
+            )
+    med_batches = _group_chunks_into_batches(medium_chunks, batch_max_chunks=55, batch_max_chars=34000, max_batches=6)
+    assert 2 <= len(med_batches) <= 6
+    flattened_files: list[str] = []
+    for batch in med_batches:
+        for ch in batch:
+            if not flattened_files or flattened_files[-1] != ch.source_file:
+                flattened_files.append(ch.source_file)
+    assert flattened_files == [f"unidad_{i:02d}.md" for i in range(1, 13)]
+
+    # 3. Carga masiva (> 260k chars, 30 archivos) -> estrictamente <= max_batches (6) con reparto equilibrado
+    huge_chunks: list[ExtractedChunk] = []
+    for f_idx in range(1, 31):
+        fname = f"{f_idx:02d}_clase_redes.pdf"
+        for p_idx in range(1, 11):
+            huge_chunks.append(
+                ExtractedChunk(
+                    source_file=fname,
+                    section_title=f"Pagina {p_idx}",
+                    content=f"Clase {f_idx:02d} Pag {p_idx}: " + ("Arquitectura OSI, VLAN, OSPF, BGP y subredes. " * 19),
+                )
+            )
+    huge_batches = _group_chunks_into_batches(huge_chunks, batch_max_chunks=55, batch_max_chars=34000, max_batches=6)
+    assert len(huge_batches) == 6
+    assert sum(len(b) for b in huge_batches) == len(huge_chunks)
+    assert all(len(b) > 0 for b in huge_batches)
+
+
+def test_v150_multipass_ingest_12_files_high_coverage_and_valid_dag(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import ai_router
+
+    # 12 archivos simulados (~120 chunks, ~90k chars) en orden desordenado
+    files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+    for f_idx in [10, 2, 12, 1, 11, 3, 9, 4, 8, 5, 7, 6]:
+        sections = [
+            f"## Unidad {f_idx:02d} Tema {s_idx:02d}\n"
+            + (
+                f"Explicacion tecnica de redes de computadores unidad {f_idx:02d} seccion {s_idx:02d} "
+                "sobre encapsulacion, TCP, UDP, enrutamiento IPv4 y subnetting. "
+                * 5
+            )
+            for s_idx in range(1, 11)
+        ]
+        md_bytes = "\n\n".join(sections).encode("utf-8")
+        files_payload.append(("files", (f"{f_idx:02d}_redes.md", md_bytes, "text/markdown")))
+
+    ai_calls: list[dict[str, Any]] = []
+
+    def fake_complete_chat(messages: list[dict[str, str]], **kwargs: Any) -> ai_router.AiCompletion:
+        call_num = len(ai_calls) + 1
+        ai_calls.append({"messages": messages, "kwargs": kwargs})
+        payload = {
+            "nodes": [
+                {
+                    "id": f"B{call_num}_T1",
+                    "parent_ids": [],
+                    "branch": "theory",
+                    "block": f"Bloque {call_num} · Redes",
+                    "title": f"Fundamentos Bloque {call_num} · Capa Base",
+                    "summary": f"Resumen bloque {call_num} T1",
+                    "story_script": (
+                        f"En el bloque {call_num} estudiamos **encapsulacion**, **direccionamiento IP** y **control de flujo** "
+                        "para comprender como viajan los paquetes entre nodos de red."
+                    ),
+                    "eval_prompts": [
+                        {
+                            "id": "q1",
+                            "question": f"Explica la encapsulacion en el bloque {call_num}.",
+                            "rubric_points": ["Define encapsulacion por capas", "Relaciona cabeceras y PDU"],
+                            "challenge_type": "concept",
+                            "language": "text",
+                            "starter_code": None,
+                        },
+                        {
+                            "id": "q2",
+                            "question": f"¿Que falla si se configura mal la mascara en el bloque {call_num}?",
+                            "rubric_points": ["Identifica error de subred", "Explica perdida de ruteo"],
+                            "challenge_type": "concept",
+                            "language": "text",
+                            "starter_code": None,
+                        },
+                    ],
+                },
+                {
+                    "id": f"B{call_num}_T2",
+                    "parent_ids": [f"B{call_num}_T1"],
+                    "branch": "theory",
+                    "block": f"Bloque {call_num} · Redes",
+                    "title": f"Protocolos Bloque {call_num} · Transporte",
+                    "summary": f"Resumen bloque {call_num} T2",
+                    "story_script": (
+                        f"Continuando el bloque {call_num}, analizamos **TCP**, **UDP** y **handshaking** en escenarios reales."
+                    ),
+                    "eval_prompts": [
+                        {
+                            "id": "q1",
+                            "question": f"Compara TCP y UDP en el bloque {call_num}.",
+                            "rubric_points": ["Diferencia confiabilidad y latencia", "Cita ejemplos de uso"],
+                            "challenge_type": "concept",
+                            "language": "text",
+                            "starter_code": None,
+                        }
+                    ],
+                },
+                {
+                    "id": f"B{call_num}_T3",
+                    "parent_ids": [],
+                    "branch": "theory",
+                    "block": f"Bloque {call_num} · Redes",
+                    "title": f"Enrutamiento Bloque {call_num} · Tablas",
+                    "summary": f"Resumen bloque {call_num} T3",
+                    "story_script": (
+                        f"En la segunda columna del bloque {call_num} revisamos **OSPF**, **BGP** y **metricas de ruta**."
+                    ),
+                    "eval_prompts": [
+                        {
+                            "id": "q1",
+                            "question": f"Explica como selecciona rutas OSPF en el bloque {call_num}.",
+                            "rubric_points": ["Usa costo de enlace", "Aplica algoritmo Dijkstra"],
+                            "challenge_type": "concept",
+                            "language": "text",
+                            "starter_code": None,
+                        }
+                    ],
+                },
+                {
+                    "id": f"B{call_num}_P1",
+                    "parent_ids": [f"B{call_num}_T1", f"B{call_num}_T2", f"B{call_num}_T3"],
+                    "branch": "practice",
+                    "block": f"Bloque {call_num} · Taller",
+                    "title": f"Taller Integrador Bloque {call_num}",
+                    "summary": f"Practica bloque {call_num}",
+                    "story_script": (
+                        f"Objetivo: resolver casos practicos del bloque {call_num} sin apuntes.\n"
+                        "Integra encapsulacion, transporte y enrutamiento para aprobar con >= 7/10."
+                    ),
+                    "eval_prompts": [
+                        {
+                            "id": f"q{q_i}",
+                            "question": f"Caso practico {q_i} del bloque {call_num}: diagnostica el trafico de red.",
+                            "rubric_points": [f"Diagnostico {q_i}", "Justificacion tecnica"],
+                            "challenge_type": "concept",
+                            "language": "text",
+                            "starter_code": None,
+                        }
+                        for q_i in range(1, 7)
+                    ],
+                },
+            ]
+        }
+        return ai_router.AiCompletion(
+            text=json.dumps(payload, ensure_ascii=False),
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+        )
+
+    monkeypatch.setattr(ai_router, "complete_chat", fake_complete_chat)
+    monkeypatch.setattr(ai_router, "configured_providers", lambda: {"groq": True, "gemini": False, "ollama": False})
+
+    res = client.post(
+        "/api/v1/courses/ingest-local",
+        data={
+            "course_code": "INF2324",
+            "title": "Redes de Computadores",
+            "mode": "replace",
+        },
+        files=files_payload,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["multi_pass"] is True
+    assert body["batches_processed"] >= 2
+    assert len(ai_calls) == body["batches_processed"]
+    assert body["coverage_pct"] >= 90
+    assert body["coverage_warning"] is None
+    assert body["node_count"] >= 10
+    assert body["provider"] == "groq"
+
+    # Verificar que llamadas posteriores reciben el indice compacto de bloques previos
+    assert "B1_T1" in ai_calls[1]["messages"][1]["content"]
+    assert ai_calls[0]["kwargs"].get("max_tokens") == 6144
+    assert ai_calls[0]["kwargs"].get("allow_small_fallback") is False
+
+    # Verificar el DAG persistido en SQLite via GET /api/v1/courses/{course_id}/tree
+    tree_res = client.get(f"/api/v1/courses/{body['course_id']}/tree")
+    assert tree_res.status_code == 200, tree_res.text
+    nodes = tree_res.json()["nodes"]
+    assert len(nodes) == body["node_count"]
+    node_ids = [n["id"] for n in nodes]
+    assert len(node_ids) == len(set(node_ids))  # 100% IDs unicos
+    valid_id_set = set(node_ids)
+    for n in nodes:
+        for pid in n["parent_ids"]:
+            assert pid in valid_id_set
+            assert pid != n["id"]
+    practice_nodes = [n for n in nodes if n["branch"] == "practice"]
+    assert len(practice_nodes) >= 2
+    for pn in practice_nodes:
+        assert len(pn["eval_prompts"]) >= 6
+        assert len(pn["parent_ids"]) >= 1
+    root_theory_nodes = [n for n in nodes if n["branch"] == "theory" and len(n["parent_ids"]) == 0]
+    assert len(root_theory_nodes) >= body["batches_processed"]
+
+
+def test_v150_small_upload_uses_single_pass_without_extra_latency(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import ai_router
+
+    calls = 0
+
+    def fake_single_pass(messages: list[dict[str, str]], **kwargs: Any) -> ai_router.AiCompletion:
+        nonlocal calls
+        calls += 1
+        nodes = [
+            {
+                "id": f"T{i}",
+                "parent_ids": [] if i in (1, 3) else [f"T{i - 1}"],
+                "branch": "theory",
+                "block": f"Bloque {1 if i <= 2 else 2}",
+                "title": f"Concepto {i} de Algoritmos",
+                "summary": f"Resumen {i}",
+                "story_script": f"Explicacion clara de **complejidad** y **recurrencias** para el concepto {i}.",
+                "eval_prompts": [
+                    {
+                        "id": "q1",
+                        "question": f"Explica el concepto {i}.",
+                        "rubric_points": ["Define el concepto", "Aplica a un caso"],
+                        "challenge_type": "concept",
+                        "language": "text",
+                        "starter_code": None,
+                    }
+                ],
+            }
+            for i in range(1, 6)
+        ]
+        nodes.append(
+            {
+                "id": "P1",
+                "parent_ids": ["T1", "T3"],
+                "branch": "practice",
+                "block": "Bloque Practico",
+                "title": "Taller de Algoritmos",
+                "summary": "Taller",
+                "story_script": "Objetivo: practicar complejidad y recurrencias sin apuntes.",
+                "eval_prompts": [
+                    {
+                        "id": f"q{k}",
+                        "question": f"Ejercicio {k} de analisis de algoritmos.",
+                        "rubric_points": ["Calcula cota asintotica", "Justifica"],
+                        "challenge_type": "concept",
+                        "language": "text",
+                        "starter_code": None,
+                    }
+                    for k in range(1, 7)
+                ],
+            }
+        )
+        return ai_router.AiCompletion(
+            text=json.dumps({"nodes": nodes}, ensure_ascii=False),
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+        )
+
+    monkeypatch.setattr(ai_router, "complete_chat", fake_single_pass)
+    monkeypatch.setattr(ai_router, "configured_providers", lambda: {"groq": True, "gemini": False, "ollama": False})
+
+    # 2 archivos pequenos (~10k chars totales)
+    file1 = ("# Unidad 1: Notacion Asintotica\n" + ("Analisis Big-O, Omega y Theta en algoritmos iterativos. " * 90)).encode("utf-8")
+    file2 = ("# Unidad 2: Divide y Venceras\n" + ("Teorema Maestro, MergeSort y QuickSort en arreglos grandes. " * 90)).encode("utf-8")
+    assert 8000 <= len(file1) + len(file2) <= 14000
+
+    res = client.post(
+        "/api/v1/courses/ingest-local",
+        data={
+            "course_code": "INF2210",
+            "title": "Analisis de Algoritmos",
+            "mode": "replace",
+        },
+        files=[
+            ("files", ("01_asintotica.md", file1, "text/markdown")),
+            ("files", ("02_divide.md", file2, "text/markdown")),
+        ],
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["multi_pass"] is False
+    assert body["batches_processed"] == 1
+    assert calls == 1
+    assert body["coverage_pct"] == 100
+    assert body["coverage_warning"] is None
