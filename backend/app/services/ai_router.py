@@ -616,6 +616,7 @@ def call_groq(
     temperature: float = 0.3,
     max_tokens: int | None = None,
     timeout: float = 35.0,
+    allow_small_fallback: bool = True,
 ) -> AiCompletion:
     api_key = get_secret("GROQ_API_KEY")
     if not api_key:
@@ -666,9 +667,10 @@ def call_groq(
             except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AiProviderError) as retry_exc:
                 last_err = _sanitize_error_text(str(retry_exc), api_key)
 
-    # 2. Cadena de respaldo (llama-3.1-8b-instant primero por rapidez/cuota, luego FALLBACK_GROQ_MODEL)
+    # 2. Cadena de respaldo (en tareas pesadas como ingesta de arbol, evitar degradar a 8B chico)
     fallback_models: list[str] = []
-    for cand in (GROQ_FAST_FALLBACK_MODEL, FALLBACK_GROQ_MODEL):
+    candidates = (GROQ_FAST_FALLBACK_MODEL, FALLBACK_GROQ_MODEL) if allow_small_fallback else (FALLBACK_GROQ_MODEL,)
+    for cand in candidates:
         if cand and cand != primary and cand not in fallback_models:
             fallback_models.append(cand)
 
@@ -841,12 +843,23 @@ def complete_chat(
     temperature: float = 0.3,
     max_tokens: int | None = None,
     timeout: float | None = None,
+    allow_small_fallback: bool = True,
 ) -> AiCompletion:
     """Ejecuta una completacion rotando entre los proveedores gratuitos disponibles."""
     status = configured_providers()
     order = _provider_order(preferred_provider, status)
     if not order:
         raise AiProviderError("No hay proveedores IA configurados (configura Groq, Gemini u Ollama)")
+
+    # En modo 'auto', para prompts grandes (ej. ingesta de arboles extensos) priorizar Gemini (1M contexto)
+    # antes que Groq Free (limite 12k TPM en 70B) para evitar degradacion a arboles pequenos.
+    total_input_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    if (
+        preferred_provider == "auto"
+        and "gemini" in order
+        and (total_input_chars >= 12000 or (max_tokens is not None and max_tokens >= 5000))
+    ):
+        order = ["gemini", *[p for p in order if p != "gemini"]]
 
     extra_kw: dict[str, Any] = {}
     if max_tokens is not None:
@@ -858,7 +871,13 @@ def complete_chat(
     for provider in order:
         try:
             if provider == "groq":
-                return call_groq(messages, json_mode=json_mode, temperature=temperature, **extra_kw)
+                return call_groq(
+                    messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    allow_small_fallback=allow_small_fallback,
+                    **extra_kw,
+                )
             if provider == "gemini":
                 return call_gemini(messages, json_mode=json_mode, temperature=temperature, **extra_kw)
             if provider == "ollama":

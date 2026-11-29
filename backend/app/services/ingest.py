@@ -1844,8 +1844,9 @@ def _generate_nodes_with_ai(
             preferred_provider=preferred_provider,
             json_mode=True,
             temperature=0.35,
-            max_tokens=6144,
+            max_tokens=8192,
             timeout=90.0,
+            allow_small_fallback=False,
         )
         parsed = extract_json_object(comp.text)
         raw_nodes = parsed.get("nodes")
@@ -2184,8 +2185,9 @@ def _generate_append_nodes_with_ai(
             preferred_provider=preferred_provider,
             json_mode=True,
             temperature=0.35,
-            max_tokens=6144,
+            max_tokens=8192,
             timeout=90.0,
+            allow_small_fallback=False,
         )
         parsed = extract_json_object(comp.text)
         raw_nodes = parsed.get("nodes")
@@ -2380,7 +2382,12 @@ def ingest_local_files(
             (existing_row["id"],),
         ).fetchall()
 
-    digest_text, coverage_stats = _sample_chunks_with_stats(all_chunks)
+    use_large_context = bool(ai_router.configured_providers().get("gemini")) and preferred_provider in ("auto", "gemini")
+    digest_text, coverage_stats = _sample_chunks_with_stats(
+        all_chunks,
+        max_chunks=80 if use_large_context else 48,
+        max_chars=60000 if use_large_context else 36000,
+    )
 
     if mode == "append" and existing_row is not None and len(existing_node_rows) > 0:
         real_course_id = str(existing_row["id"])

@@ -3138,7 +3138,8 @@ def test_ingest_theory_vs_practice_caps_and_fallback_avoids_duplicate_generic_ti
         default_language="en",
     )
     assert prov == "gemini"
-    assert captured.get("max_tokens") == 6144
+    assert captured.get("max_tokens") == 8192
+    assert captured.get("allow_small_fallback") is False
     t_node = next(n for n in ai_nodes if n["branch"] == "theory")
     p_node = next(n for n in ai_nodes if n["branch"] == "practice")
     assert len(t_node["eval_prompts"]) == 5  # theory cap <= 5
@@ -3411,3 +3412,49 @@ def test_dictation_question_never_leaks_audio_text() -> None:
     assert normalized["question"] == DEFAULT_DICTATION_QUESTION
     assert "fridge" not in normalized["question"].lower()
     assert normalized["interaction_data"]["audio_text"] == "There isn't any milk in the fridge."
+
+
+def test_complete_chat_prioritizes_gemini_for_large_ingest_and_blocks_8b_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regresion v1.3.2: prompts grandes en modo auto priorizan Gemini (1M contexto) y no degradan a 8B."""
+    from app.services import ai_router
+
+    called: list[str] = []
+
+    monkeypatch.setattr(
+        ai_router,
+        "configured_providers",
+        lambda: {"groq": True, "gemini": True, "ollama": False},
+    )
+
+    def fake_gemini(messages, **kwargs):  # type: ignore[no-untyped-def]
+        called.append("gemini")
+        return ai_router.AiCompletion(text='{"nodes": []}', provider="gemini", model="gemini-3.1-flash-lite")
+
+    def fake_groq(messages, **kwargs):  # type: ignore[no-untyped-def]
+        called.append("groq")
+        return ai_router.AiCompletion(text="ok", provider="groq", model="llama-3.3-70b-versatile")
+
+    monkeypatch.setattr(ai_router, "call_gemini", fake_gemini)
+    monkeypatch.setattr(ai_router, "call_groq", fake_groq)
+
+    # Prompt grande -> debe elegir gemini primero en modo auto
+    res = ai_router.complete_chat(
+        [{"role": "user", "content": "x" * 13000}],
+        preferred_provider="auto",
+        max_tokens=8192,
+        allow_small_fallback=False,
+    )
+    assert res.provider == "gemini"
+    assert called == ["gemini"]
+
+    # Prompt corto -> sigue eligiendo groq primero por velocidad
+    called.clear()
+    res_short = ai_router.complete_chat(
+        [{"role": "user", "content": "Hola"}],
+        preferred_provider="auto",
+        max_tokens=512,
+    )
+    assert res_short.provider == "groq"
+    assert called == ["groq"]
