@@ -361,16 +361,6 @@ def get_node_tts_timings_data(
     return _normalize_timings_payload(cleaned, {})
 
 
-def get_node_tts_timings(
-    *,
-    course_id: str,
-    text: str,
-    voice: str | None = None,
-) -> list[dict[str, Any]]:
-    """Devuelve las marcas de tiempo sincronizadas por oracion [{text, start, end}]."""
-    return get_node_tts_timings_data(course_id=course_id, text=text, voice=voice)["sentences"]
-
-
 def clear_node_tts_cache(course_id: str, text: str | None = None) -> None:
     """Elimina archivos .mp3 y .timings.json en cache al regenerar una historia."""
     if not text or not text.strip():

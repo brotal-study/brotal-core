@@ -99,6 +99,10 @@ export function ProgressRing({
   )
 }
 
+/**
+ * Unico indicador visual de progreso: solo la barra rellenandose con el % dentro.
+ * Sin circulos ni spinners redundantes al lado.
+ */
 export function ProgressBar({
   pct,
   label,
@@ -119,36 +123,45 @@ export function ProgressBar({
     tone === 'emerald'
       ? 'bg-emerald-600 dark:bg-emerald-500'
       : 'bg-indigo-600 dark:bg-indigo-500'
-  const ringColor =
-    tone === 'emerald'
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : 'text-indigo-600 dark:text-indigo-400'
 
   return (
     <div
       role="status"
       aria-live="polite"
-      className={`rounded-lg border border-indigo-200/80 bg-indigo-50/75 dark:border-indigo-800/70 dark:bg-indigo-950/35 ${
+      className={`rounded-lg border border-indigo-200/80 bg-indigo-50/70 dark:border-indigo-800/70 dark:bg-indigo-950/35 ${
         compact ? 'px-3 py-2' : 'px-3.5 py-2.5'
       } ${className}`}
     >
       <div className="flex items-center justify-between gap-2 text-xs">
-        <span className="flex min-w-0 items-center gap-2 font-medium text-indigo-900 dark:text-indigo-200">
-          <ProgressRing pct={clamped} size={14} className={ringColor} />
-          <span className="truncate">{label || 'Procesando...'}</span>
+        <span className="truncate font-medium text-indigo-950 dark:text-indigo-200">
+          {label || 'Procesando...'}
         </span>
-        <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-indigo-700 dark:text-indigo-300">
-          {clamped}%
-          {typeof elapsedSec === 'number' && elapsedSec >= 3 ? ` · ${elapsedSec}s` : ''}
-        </span>
+        {typeof elapsedSec === 'number' && elapsedSec >= 3 && (
+          <span className="shrink-0 font-mono text-[11px] tabular-nums text-indigo-700/80 dark:text-indigo-300/80">
+            {elapsedSec}s
+          </span>
+        )}
       </div>
-      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/80 dark:bg-indigo-900/70">
+      <div
+        className={`relative mt-1.5 w-full overflow-hidden rounded-full bg-indigo-200/85 dark:bg-slate-800 ${
+          compact ? 'h-4' : 'h-5'
+        }`}
+      >
         <div
           className={`relative h-full overflow-hidden rounded-full transition-all duration-300 ease-out ${barColor}`}
           style={{ width: `${clamped}%` }}
         >
-          <span className="absolute inset-0 animate-pulse bg-white/25" />
+          <span className="absolute inset-0 animate-pulse bg-white/20" />
         </div>
+        <span
+          className={`pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[11px] font-bold tabular-nums drop-shadow-[0_1px_1px_rgba(0,0,0,0.35)] ${
+            clamped >= 48
+              ? 'text-white'
+              : 'text-indigo-950 dark:text-slate-100'
+          }`}
+        >
+          {clamped}%
+        </span>
       </div>
     </div>
   )

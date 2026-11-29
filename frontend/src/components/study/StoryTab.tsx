@@ -658,7 +658,7 @@ export default function StoryTab({
         title="Genera otra explicación usando el estilo pedagógico seleccionado"
         className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:hover:bg-slate-800"
       >
-        <RefreshCw size={13} className={regenerating ? 'animate-spin' : ''} />
+        <RefreshCw size={13} />
         {regenerating ? 'Re-explicando...' : 'Otra explicación'}
       </button>
     </div>
