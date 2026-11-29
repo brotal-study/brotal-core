@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  Clock,
   Code2,
   FilePlus2,
   FileText,
@@ -12,7 +11,6 @@ import {
   Info,
   Languages,
   Layers,
-  Loader2,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -29,6 +27,7 @@ import {
 } from '../../api/curriculum'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
+import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
   open: boolean
@@ -60,6 +59,16 @@ export default function IngestModal({
   const [engineType, setEngineType] = useState<IngestEngineType>('auto')
   const [existingFilesCount, setExistingFilesCount] = useState(0)
   const [busy, setBusy] = useState(false)
+  const ingestProgress = useTimedProgress(
+    busy,
+    [
+      { atPct: 0, label: 'Extrayendo texto y secciones de tus archivos...' },
+      { atPct: 24, label: 'Indexando contenido completo en SQLite FTS5...' },
+      { atPct: 48, label: 'Diseñando el árbol de estudio y talleres con IA...' },
+      { atPct: 80, label: 'Validando ejercicios y guardando el ramo...' },
+    ],
+    22000,
+  )
   const [elapsedSec, setElapsedSec] = useState(0)
   const [err, setErr] = useState<string | null>(null)
   const [result, setResult] = useState<IngestLocalResponse | null>(null)
@@ -440,21 +449,12 @@ export default function IngestModal({
             </div>
 
             {busy && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="flex flex-col gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-200"
-              >
-                <div className="flex items-center justify-between font-medium">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Loader2 size={14} className="animate-spin text-indigo-600 dark:text-indigo-400" />
-                    Procesando tus apuntes...
-                  </span>
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                    <Clock size={12} /> {elapsedSec}s
-                  </span>
-                </div>
-                <ol className="space-y-1 text-[11px]">
+              <div className="flex flex-col gap-2">
+                <ProgressBar
+                  pct={ingestProgress.pct}
+                  label={`${ingestProgress.label} (${elapsedSec}s)`}
+                />
+                <ol className="space-y-1 rounded-md border border-indigo-200/70 bg-indigo-50/40 px-3 py-2 text-[11px] text-indigo-950 dark:border-indigo-800/60 dark:bg-indigo-950/25 dark:text-indigo-200">
                   <li className={activeStep >= 1 ? 'font-semibold' : 'opacity-60'}>
                     1. Extrayendo texto de {files.length} archivo(s)
                   </li>
@@ -484,9 +484,9 @@ export default function IngestModal({
                 disabled={busy || files.length === 0}
                 className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
               >
-                {busy && <Loader2 size={14} className="animate-spin" />}
+                {busy && <ProgressRing pct={ingestProgress.pct} size={14} />}
                 {busy
-                  ? `Procesando (${elapsedSec}s)...`
+                  ? `Procesando ${ingestProgress.pct}% (${elapsedSec}s)`
                   : effectiveMode === 'append'
                     ? 'Agregar material al árbol'
                     : 'Generar árbol de estudio'}
