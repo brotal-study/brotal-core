@@ -4145,3 +4145,64 @@ def test_v151_markdown_tables_preserved_in_story_and_stripped_from_tts() -> None
     assert "| :--- | :--- | :--- | :--- |" in _strip_bullets(story)
     assert "| Pronombre | Afirmativo | Negativo | Pregunta |" in _strip_bullet_lists(story)
     assert "| :--- | :--- | :--- | :--- |" in _strip_bullet_lists(story)
+
+
+def test_v154_language_eval_strips_java_blocks_and_never_marks_failed_with_full_rubric(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regresion v1.5.4: en language_studio no se cuela codigo Java y 2/2 criterios nunca es 'failed'."""
+    from app.services import ai_router
+
+    fake_json = {
+        "score": 5.5,
+        "covered_points": ["q1::0", "q1::1"],
+        "imprecisions": ["Falta el verbo is en He is always late for class."],
+        "re_explanation": (
+            "Recuerda usar **to be** antes de late.\n\n"
+            "```java\nString frase = \"He always late\";\n```"
+        ),
+        "routing_suggestion": "Reintenta este nodo reforzando to be.",
+        "prompt_reviews": [
+            {
+                "prompt_id": "q1",
+                "status": "failed",
+                "diagnosis": "Falta el verbo principal is.",
+                "code_fixes": [
+                    {
+                        "broken_snippet": "He always late for class",
+                        "fixed_snippet": "He is always late for class",
+                        "why": "Este cambio añade el verbo is.",
+                    }
+                ],
+                "corrected_solution": "He is always late for class.",
+            }
+        ],
+    }
+
+    monkeypatch.setattr(
+        ai_router,
+        "complete_chat",
+        lambda *args, **kwargs: ai_router.AiCompletion(
+            text=json.dumps(fake_json), provider="groq", model="llama-3.3-70b-versatile"
+        ),
+    )
+
+    res = ai_router.evaluate_with_ai(
+        node_title="Present Simple",
+        story_script="Present Simple routines",
+        eval_prompts=[
+            {
+                "id": "q1",
+                "question": "Traduce: Él siempre llega tarde a clase.",
+                "rubric_points": ["Adverbio always", "Orden SVO"],
+                "challenge_type": "translate",
+                "language": "en",
+            }
+        ],
+        answers_by_prompt={"q1": "He always late for class"},
+        engine_type="language_studio",
+    )
+    assert res["re_explanation"] is not None
+    assert "```java" not in res["re_explanation"]
+    assert "String frase" not in res["re_explanation"]
+    assert res["prompt_reviews"][0]["status"] == "partial"
