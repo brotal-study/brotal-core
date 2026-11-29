@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   CalendarClock,
   CheckCircle2,
+  CircleX,
+  ClipboardCheck,
   Clock,
   FlaskConical,
   Loader2,
@@ -16,10 +19,15 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  evaluateDayCheck,
+  generateDayCheck,
   generateExamRoute,
   getExamRoute,
   type CooldownMode,
   type CourseTree,
+  type DayCheckEvalResponse,
+  type DayCheckResponse,
+  type ExamRouteDay,
   type ExamRouteResponse,
   type ExamRouteStep,
 } from '../../api/study'
@@ -82,9 +90,62 @@ export default function ExamRouteModal({
   const [goal, setGoal] = useState('')
   const [examTopics, setExamTopics] = useState('')
 
+  // Estado del control integrador "Veamos que aprendiste"
+  const [activeDayCheckLabel, setActiveDayCheckLabel] = useState<string | null>(null)
+  const [dayCheckLoading, setDayCheckLoading] = useState(false)
+  const [dayCheckData, setDayCheckData] = useState<DayCheckResponse | null>(null)
+  const [dayCheckAnswers, setDayCheckAnswers] = useState<Record<string, string>>({})
+  const [dayCheckEvaluating, setDayCheckEvaluating] = useState(false)
+  const [dayCheckResult, setDayCheckResult] = useState<DayCheckEvalResponse | null>(null)
+  const [dayCheckError, setDayCheckError] = useState<string | null>(null)
+  const [generatingExtraRound, setGeneratingExtraRound] = useState(false)
+
+  const dayCheckGenProgress = useTimedProgress(
+    dayCheckLoading,
+    [
+      { atPct: 0, label: 'Reuniendo los nodos completados del día...' },
+      { atPct: 38, label: 'Diseñando preguntas integradoras sin apuntes...' },
+      { atPct: 76, label: 'Armando rúbrica de verificación...' },
+    ],
+    8000,
+  )
+  const dayCheckEvalProgress = useTimedProgress(
+    dayCheckEvaluating,
+    [
+      { atPct: 0, label: 'Enviando respuestas del control al Tutor IA...' },
+      { atPct: 35, label: 'Detectando lagunas y nodos por reforzar...' },
+      { atPct: 75, label: 'Calculando puntaje y recomendaciones...' },
+    ],
+    8500,
+  )
+  const extraRoundProgress = useTimedProgress(
+    generatingExtraRound,
+    [
+      { atPct: 0, label: 'Analizando tu dominio actual...' },
+      { atPct: 45, label: 'Armando ronda extra para pulir hoy...' },
+      { atPct: 80, label: 'Actualizando ruta de examen...' },
+    ],
+    8000,
+  )
+
+  const resetDayCheck = () => {
+    setActiveDayCheckLabel(null)
+    setDayCheckLoading(false)
+    setDayCheckData(null)
+    setDayCheckAnswers({})
+    setDayCheckEvaluating(false)
+    setDayCheckResult(null)
+    setDayCheckError(null)
+    setGeneratingExtraRound(false)
+  }
+
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      resetDayCheck()
+      return
+    }
     let active = true
+    resetDayCheck()
     setError(null)
     setLoadingInitial(true)
     void getExamRoute(tree.course_id)
@@ -146,6 +207,94 @@ export default function ExamRouteModal({
       setGenerating(false)
     }
   }
+
+  const handleStartDayCheck = async (day: ExamRouteDay) => {
+    const nodeIds = [
+      ...new Set(day.steps.map((s) => s.node_id).filter((id): id is string => Boolean(id))),
+    ]
+    if (nodeIds.length === 0) return
+    setActiveDayCheckLabel(day.day_label)
+    setDayCheckData(null)
+    setDayCheckAnswers({})
+    setDayCheckResult(null)
+    setDayCheckError(null)
+    setDayCheckLoading(true)
+    try {
+      const data = await generateDayCheck(tree.course_id, {
+        node_ids: nodeIds,
+        day_label: day.day_label,
+      })
+      setDayCheckData(data)
+    } catch (err: unknown) {
+      setDayCheckError(
+        err instanceof Error ? err.message : 'No se pudo generar el control del día.',
+      )
+    } finally {
+      setDayCheckLoading(false)
+    }
+  }
+
+  const handleEvaluateDayCheck = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!dayCheckData) return
+    setDayCheckError(null)
+    setDayCheckEvaluating(true)
+    try {
+      const res = await evaluateDayCheck(tree.course_id, {
+        day_label: dayCheckData.day_label,
+        questions: dayCheckData.questions,
+        answers: dayCheckData.questions.map((q) => ({
+          prompt_id: q.id,
+          text: dayCheckAnswers[q.id] ?? '',
+        })),
+      })
+      setDayCheckResult(res)
+    } catch (err: unknown) {
+      setDayCheckError(
+        err instanceof Error ? err.message : 'No se pudo evaluar el control del día.',
+      )
+    } finally {
+      setDayCheckEvaluating(false)
+    }
+  }
+
+  const handleRequestExtraRound = async () => {
+    if (!route) return
+    setDayCheckError(null)
+    setGeneratingExtraRound(true)
+    try {
+      const updated = await generateExamRoute(tree.course_id, {
+        exam_date: route.exam_date,
+        hours_per_day: route.hours_per_day,
+        goal: route.goal,
+        exam_topics: route.exam_topics,
+        extra_round: true,
+      })
+      setRoute(updated)
+      setShowForm(false)
+      onRouteUpdated?.(updated)
+      resetDayCheck()
+    } catch (err: unknown) {
+      setDayCheckError(
+        err instanceof Error ? err.message : 'No se pudo generar la ronda extra para hoy.',
+      )
+    } finally {
+      setGeneratingExtraRound(false)
+    }
+  }
+
+  const isDayCompleted = (day: ExamRouteDay): boolean => {
+    const nodeSteps = day.steps.filter((s) => Boolean(s.node_id))
+    if (nodeSteps.length === 0) return false
+    return nodeSteps.every((s) => {
+      const cur = tree.progress[s.node_id as string]?.mastery_level ?? 0
+      return cur >= s.target_mastery
+    })
+  }
+
+  const hasDayCheckAnswer = Boolean(
+    dayCheckData?.questions.some((q) => (dayCheckAnswers[q.id] ?? '').trim().length > 0),
+  )
 
   const renderStep = (step: ExamRouteStep, idx: number) => {
     const progress = step.node_id ? tree.progress[step.node_id] : undefined
@@ -237,7 +386,7 @@ export default function ExamRouteModal({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {route && (
+            {route && !activeDayCheckLabel && (
               <button
                 type="button"
                 onClick={() => setShowForm((v) => !v)}
@@ -275,7 +424,221 @@ export default function ExamRouteModal({
             </div>
           )}
 
-          {!loadingInitial && showForm && (
+          {!loadingInitial && activeDayCheckLabel && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5 dark:border-slate-800">
+                <div className="flex items-center gap-2">
+                  <ClipboardCheck size={16} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Veamos qué aprendiste · {activeDayCheckLabel}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Mini-control integrador sobre los nodos completados de este día.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={dayCheckLoading || dayCheckEvaluating || generatingExtraRound}
+                  onClick={resetDayCheck}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ArrowLeft size={12} />
+                  Volver a la ruta
+                </button>
+              </div>
+
+              {dayCheckError && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
+                >
+                  {dayCheckError}
+                </div>
+              )}
+
+              {dayCheckLoading && (
+                <div className="py-4">
+                  <ProgressBar
+                    pct={dayCheckGenProgress.pct}
+                    label={dayCheckGenProgress.label}
+                  />
+                </div>
+              )}
+
+              {!dayCheckLoading && dayCheckData && !dayCheckResult && (
+                <form onSubmit={(e) => void handleEvaluateDayCheck(e)} className="space-y-3">
+                  {dayCheckData.questions.map((q, idx) => (
+                    <div
+                      key={q.id}
+                      className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                          Pregunta {idx + 1} de {dayCheckData.questions.length}
+                        </span>
+                        <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                          {q.node_title}
+                        </span>
+                      </div>
+                      <p className="text-sm font-medium leading-snug text-slate-900 dark:text-slate-100">
+                        {q.question}
+                      </p>
+                      <textarea
+                        rows={3}
+                        value={dayCheckAnswers[q.id] ?? ''}
+                        onChange={(e) =>
+                          setDayCheckAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
+                        }
+                        placeholder="Responde con tus propias palabras sin mirar apuntes..."
+                        aria-label={`Respuesta pregunta ${idx + 1}`}
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                  ))}
+
+                  {dayCheckEvaluating && (
+                    <ProgressBar
+                      pct={dayCheckEvalProgress.pct}
+                      label={dayCheckEvalProgress.label}
+                    />
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Generado por: <span className="font-mono">{dayCheckData.provider}</span>
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={!hasDayCheckAnswer || dayCheckEvaluating}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                    >
+                      {dayCheckEvaluating ? (
+                        <ProgressRing pct={dayCheckEvalProgress.pct} size={14} />
+                      ) : (
+                        <CheckCircle2 size={14} />
+                      )}
+                      {dayCheckEvaluating
+                        ? `Evaluando ${dayCheckEvalProgress.pct}%`
+                        : 'Entregar y evaluar control'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {!dayCheckLoading && dayCheckResult && (
+                <div className="space-y-4">
+                  <div
+                    className={`flex items-start gap-3 rounded-lg border p-3.5 ${
+                      dayCheckResult.passed
+                        ? 'border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/40'
+                        : 'border-rose-300 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/40'
+                    }`}
+                  >
+                    {dayCheckResult.passed ? (
+                      <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <CircleX className="mt-0.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                    )}
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-base font-bold text-slate-900 dark:text-slate-100">
+                        {dayCheckResult.score.toFixed(1)} / 10 ·{' '}
+                        {dayCheckResult.passed ? 'Control aprobado' : 'Necesita refuerzo'}
+                      </div>
+                      <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                        {dayCheckResult.summary}
+                      </p>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Evaluado por: <span className="font-mono">{dayCheckResult.provider}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {dayCheckResult.weak_nodes.length > 0 && (
+                    <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50/70 p-3 dark:border-amber-800/80 dark:bg-amber-950/30">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-950 dark:text-amber-200">
+                        <AlertTriangle size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                        Nodos débiles detectados ({dayCheckResult.weak_nodes.length})
+                      </div>
+                      <div className="space-y-2">
+                        {dayCheckResult.weak_nodes.map((w) => (
+                          <div
+                            key={w.node_id}
+                            className="flex flex-wrap items-start justify-between gap-2.5 rounded-md border border-amber-200/90 bg-white p-2.5 text-xs dark:border-amber-800/60 dark:bg-slate-900/80"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                  {w.title}
+                                </span>
+                                <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">
+                                  <Clock size={10} />
+                                  {w.suggested_minutes} min
+                                </span>
+                              </div>
+                              <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                                {w.reason}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectNode(w.node_id)
+                                onClose()
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                            >
+                              Reforzar ahora <ArrowRight size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {generatingExtraRound && (
+                    <ProgressBar
+                      pct={extraRoundProgress.pct}
+                      label={extraRoundProgress.label}
+                      compact
+                    />
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {dayCheckResult.recommend_extra_round && (
+                      <button
+                        type="button"
+                        disabled={generatingExtraRound}
+                        onClick={() => void handleRequestExtraRound()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+                      >
+                        {generatingExtraRound ? (
+                          <ProgressRing pct={extraRoundProgress.pct} size={14} />
+                        ) : (
+                          <Sparkles size={14} />
+                        )}
+                        {generatingExtraRound
+                          ? `Generando ronda extra ${extraRoundProgress.pct}%`
+                          : 'Solicitar nueva ronda para hoy (pulir más)'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={generatingExtraRound}
+                      onClick={resetDayCheck}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <ArrowLeft size={13} />
+                      Volver a la ruta
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!loadingInitial && !activeDayCheckLabel && showForm && (
             <form
               onSubmit={(e) => void handleGenerate(e)}
               className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50"
@@ -358,7 +721,7 @@ export default function ExamRouteModal({
             </form>
           )}
 
-          {!loadingInitial && route && (
+          {!loadingInitial && !activeDayCheckLabel && route && (
             <div className="space-y-4">
               <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3.5 dark:border-indigo-800/70 dark:bg-indigo-950/35">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -434,14 +797,25 @@ export default function ExamRouteModal({
               <div className="space-y-3">
                 {route.days.map((day, dIdx) => {
                   const totalMin = day.steps.reduce((acc, s) => acc + (s.estimated_minutes || 0), 0)
+                  const dayDone = isDayCompleted(day)
                   return (
                     <section
                       key={`${day.date}-${dIdx}`}
-                      className="rounded-lg border border-slate-200 p-3 dark:border-slate-800"
+                      className={`rounded-lg border p-3 ${
+                        dayDone
+                          ? 'border-emerald-300/90 bg-emerald-50/25 dark:border-emerald-800/80 dark:bg-emerald-950/15'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
                     >
                       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
                         <div>
-                          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {dayDone && (
+                              <CheckCircle2
+                                size={13}
+                                className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                              />
+                            )}
                             {day.day_label}
                           </h3>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -454,6 +828,21 @@ export default function ExamRouteModal({
                         </span>
                       </div>
                       <div className="space-y-2">{day.steps.map(renderStep)}</div>
+                      {dayDone && (
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-300/80 bg-emerald-50/80 px-3 py-2 dark:border-emerald-800/80 dark:bg-emerald-950/40">
+                          <span className="text-xs font-medium text-emerald-950 dark:text-emerald-200">
+                            Completaste el 100% de los bloques de este día.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleStartDayCheck(day)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-500 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                          >
+                            <ClipboardCheck size={14} />
+                            Veamos qué aprendiste (Control del día)
+                          </button>
+                        </div>
+                      )}
                     </section>
                   )
                 })}

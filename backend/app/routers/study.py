@@ -16,6 +16,12 @@ from app.db.database import _connect, get_conn
 from app.schemas.pack import EvalPrompt, PackNode
 from app.schemas.study import (
     CourseTreeResponse,
+    DayCheckEvalRequest,
+    DayCheckEvalResponse,
+    DayCheckQuestion,
+    DayCheckRequest,
+    DayCheckResponse,
+    DayCheckWeakNode,
     EvaluateRequest,
     EvaluateResponse,
     ExamRouteRequest,
@@ -36,10 +42,12 @@ from app.services.ai_router import (
     LANGUAGE_INTERACTIVE_CHALLENGE_TYPES,
     AiProviderError,
     build_prompt_reviews_and_routing,
+    evaluate_day_check_with_ai,
     evaluate_language_fallback_deterministic,
     evaluate_with_ai,
     generate_cinema_reel_with_ai,
     generate_code_storyboard_with_ai,
+    generate_day_check_with_ai,
     generate_exam_route_with_ai,
     regenerate_questions_with_ai,
     regenerate_story_with_ai,
@@ -150,6 +158,7 @@ def get_course_tree(
 
         pr = prog_by_id.get(nid)
         if pr is not None:
+            pr_keys = set(pr.keys())
             progress[nid] = NodeProgress(
                 node_id=nid,
                 mastery_level=pr["mastery_level"],
@@ -158,6 +167,7 @@ def get_course_tree(
                 best_score=pr["best_score"],
                 last_score=pr["last_score"],
                 last_practiced_at=pr["last_practiced_at"],
+                consecutive_fails=int(pr["consecutive_fails"]) if "consecutive_fails" in pr_keys else 0,
             )
         else:
             progress[nid] = NodeProgress(node_id=nid)
@@ -294,9 +304,9 @@ def post_evaluate_node(
     conn.execute(
         """
         INSERT OR IGNORE INTO node_progress (
-            course_id, node_id, mastery_level, next_review_at, training_reps, best_score
+            course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
         )
-        VALUES (?, ?, 0, NULL, 0, 0);
+        VALUES (?, ?, 0, NULL, 0, 0, 0);
         """,
         (real_course_id, node_id),
     )
@@ -306,15 +316,20 @@ def post_evaluate_node(
     ).fetchone()
     assert prog_row is not None
 
+    prog_keys = set(prog_row.keys())
+    current_mastery = int(prog_row["mastery_level"])
+    current_fails = int(prog_row["consecutive_fails"]) if "consecutive_fails" in prog_keys else 0
+
     now = datetime.now(UTC)
     result = apply_evaluation(
-        mastery_level=int(prog_row["mastery_level"]),
+        mastery_level=current_mastery,
         training_reps=int(prog_row["training_reps"]),
         best_score=float(prog_row["best_score"]),
         next_review_at=_parse_iso(prog_row["next_review_at"]),
         score=computed_score,
         cooldown_mode=cooldown_mode,
         now=now,
+        consecutive_fails=current_fails,
     )
 
     now_iso = _format_iso(now)
@@ -328,7 +343,8 @@ def post_evaluate_node(
             training_reps = ?,
             best_score = ?,
             last_score = ?,
-            last_practiced_at = ?
+            last_practiced_at = ?,
+            consecutive_fails = ?
         WHERE course_id = ? AND node_id = ?;
         """,
         (
@@ -338,6 +354,7 @@ def post_evaluate_node(
             result.best_score,
             result.score,
             now_iso,
+            result.consecutive_fails,
             real_course_id,
             node_id,
         ),
@@ -361,6 +378,48 @@ def post_evaluate_node(
             now_iso,
         ),
     )
+
+    questions_upgraded = False
+    leveled_up = (
+        result.counted_mastery
+        and result.mastery_level > current_mastery
+        and result.mastery_level in (1, 2)
+    )
+    if leveled_up or result.demoted:
+        try:
+            q_style_row = conn.execute("SELECT question_style FROM user_profile WHERE id = 1;").fetchone()
+            question_style = (
+                str(q_style_row["question_style"])
+                if (q_style_row and "question_style" in set(q_style_row.keys()) and q_style_row["question_style"])
+                else "direct"
+            )
+            upgraded_raw, _q_prov = regenerate_questions_with_ai(
+                course_title=course_row["title"],
+                world_metaphor=_extract_world_metaphor(course_row),
+                node_title=node_row["title"],
+                node_summary=node_row["summary"] or "",
+                story_script=node_row["story_script"] or "",
+                eval_prompts=eval_prompts,
+                preferred_provider=ai_provider,
+                question_style=question_style,
+                engine_type=course_row["engine_type"] or "concept_tree",
+                branch=node_row["branch"] or "theory",
+                difficulty_level=result.mastery_level,
+            )
+            validated_upgraded = [EvalPrompt.model_validate(p) for p in upgraded_raw]
+            if validated_upgraded:
+                conn.execute(
+                    "UPDATE course_nodes SET eval_prompts_json = ? WHERE course_id = ? AND id = ?;",
+                    (
+                        json.dumps([p.model_dump() for p in validated_upgraded], ensure_ascii=False),
+                        real_course_id,
+                        node_id,
+                    ),
+                )
+                questions_upgraded = True
+        except Exception:  # noqa: BLE001 - conservar preguntas existentes si falla la IA
+            questions_upgraded = False
+
     conn.commit()
 
     updated_progress = NodeProgress(
@@ -371,6 +430,7 @@ def post_evaluate_node(
         best_score=result.best_score,
         last_score=result.score,
         last_practiced_at=now_iso,
+        consecutive_fails=result.consecutive_fails,
     )
 
     return EvaluateResponse(
@@ -384,6 +444,9 @@ def post_evaluate_node(
         evaluated_by=evaluated_by,
         prompt_reviews=[PromptReviewItem.model_validate(pr) for pr in prompt_reviews_raw],
         routing_suggestion=routing_suggestion,
+        demoted=result.demoted,
+        demotion_warning=result.demotion_warning,
+        questions_upgraded=questions_upgraded,
     )
 
 
@@ -479,6 +542,11 @@ def post_regenerate_questions(
 
     eval_prompts: list[dict[str, Any]] = json.loads(node_row["eval_prompts_json"] or "[]")
     world_metaphor = _extract_world_metaphor(course_row)
+    prog_row = conn.execute(
+        "SELECT mastery_level FROM node_progress WHERE course_id = ? AND node_id = ?;",
+        (real_course_id, node_id),
+    ).fetchone()
+    current_mastery = int(prog_row["mastery_level"]) if prog_row is not None else 0
 
     new_prompts_raw, provider = regenerate_questions_with_ai(
         course_title=course_row["title"],
@@ -491,6 +559,7 @@ def post_regenerate_questions(
         question_style=question_style,
         engine_type=course_row["engine_type"] or "concept_tree",
         branch=node_row["branch"] or "theory",
+        difficulty_level=current_mastery,
     )
     validated_prompts = [EvalPrompt.model_validate(p) for p in new_prompts_raw]
 
@@ -1215,7 +1284,8 @@ def reset_course_progress(
             training_reps = 0,
             best_score = 0,
             last_score = NULL,
-            last_practiced_at = NULL
+            last_practiced_at = NULL,
+            consecutive_fails = 0
         WHERE course_id = ?;
         """,
         (real_course_id,),
@@ -1253,6 +1323,18 @@ def get_exam_route(
     except ValueError:
         days_left = 0
 
+    raw_days = payload.get("days") or []
+    normalized_days: list[dict[str, Any]] = []
+    for d in raw_days:
+        if isinstance(d, dict):
+            day_copy = dict(d)
+            if "total_minutes" not in day_copy or day_copy["total_minutes"] is None:
+                steps_list = day_copy.get("steps") or []
+                day_copy["total_minutes"] = sum(
+                    int(s.get("estimated_minutes") or 0) for s in steps_list if isinstance(s, dict)
+                )
+            normalized_days.append(day_copy)
+
     return ExamRouteResponse(
         course_id=real_course_id,
         course_title=course_row["title"],
@@ -1265,7 +1347,7 @@ def get_exam_route(
         recommended_cooldown_mode="urgency"
         if payload.get("recommended_cooldown_mode") == "urgency"
         else "semester",
-        days=payload.get("days") or [],
+        days=normalized_days,
         uncovered_topics=payload.get("uncovered_topics") or [],
         provider=row["provider"] or "local_fallback",
         updated_at=row["updated_at"],
@@ -1299,6 +1381,7 @@ def post_exam_route(
     nodes_payload: list[dict[str, Any]] = []
     for r in node_rows:
         pr = prog_by_id.get(r["id"])
+        pr_keys = set(pr.keys()) if pr is not None else set()
         nodes_payload.append(
             {
                 "id": r["id"],
@@ -1306,9 +1389,12 @@ def post_exam_route(
                 "block": r["block_label"] or "",
                 "branch": r["branch"],
                 "summary": r["summary"] or "",
+                "story_script": (r["story_script"] or "")[:1500],
                 "parent_ids": json.loads(r["parent_ids_json"] or "[]"),
                 "mastery_level": int(pr["mastery_level"]) if pr else 0,
                 "best_score": float(pr["best_score"]) if pr else 0.0,
+                "last_score": float(pr["last_score"]) if (pr and pr["last_score"] is not None) else None,
+                "consecutive_fails": int(pr["consecutive_fails"]) if (pr and "consecutive_fails" in pr_keys) else 0,
             }
         )
 
@@ -1325,6 +1411,7 @@ def post_exam_route(
         goal=req.goal,
         exam_topics=req.exam_topics,
         preferred_provider=ai_provider,
+        extra_round=req.extra_round,
     )
 
     now_iso = _format_iso(datetime.now(UTC)) or datetime.now(UTC).isoformat()
@@ -1371,6 +1458,104 @@ def post_exam_route(
         uncovered_topics=route_data["uncovered_topics"],
         provider=provider,
         updated_at=now_iso,
+    )
+
+
+@router.post("/courses/{course_id}/exam-route/day-check", response_model=DayCheckResponse)
+def post_exam_route_day_check(
+    course_id: str,
+    req: DayCheckRequest,
+    conn: DbConn,
+) -> DayCheckResponse:
+    course_row = resolve_course_row(conn, course_id)
+    if course_row is None:
+        raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
+
+    real_course_id = str(course_row["id"])
+    node_rows = conn.execute(
+        "SELECT * FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
+        (real_course_id,),
+    ).fetchall()
+    if not node_rows:
+        raise HTTPException(status_code=404, detail=f"Course '{course_id}' has no skill tree installed")
+
+    rows_by_id = {str(r["id"]): r for r in node_rows}
+    selected_rows: list[sqlite3.Row] = []
+    if req.node_ids:
+        seen: set[str] = set()
+        for nid in req.node_ids:
+            if nid in rows_by_id and nid not in seen:
+                seen.add(nid)
+                selected_rows.append(rows_by_id[nid])
+    if not selected_rows:
+        selected_rows = list(node_rows[:4])
+
+    nodes_payload = [
+        {
+            "id": str(r["id"]),
+            "title": str(r["title"]),
+            "summary": str(r["summary"] or ""),
+            "story_script": str(r["story_script"] or ""),
+            "eval_prompts": json.loads(r["eval_prompts_json"] or "[]"),
+        }
+        for r in selected_rows
+    ]
+
+    questions_raw, provider = generate_day_check_with_ai(
+        course_title=course_row["title"],
+        engine_type=course_row["engine_type"] or "concept_tree",
+        day_label=req.day_label,
+        nodes=nodes_payload,
+        preferred_provider=_profile_ai_provider(conn),
+    )
+
+    return DayCheckResponse(
+        day_label=req.day_label,
+        questions=[DayCheckQuestion.model_validate(q) for q in questions_raw],
+        provider=provider,
+    )
+
+
+@router.post("/courses/{course_id}/exam-route/day-check/evaluate", response_model=DayCheckEvalResponse)
+def post_exam_route_day_check_evaluate(
+    course_id: str,
+    req: DayCheckEvalRequest,
+    conn: DbConn,
+) -> DayCheckEvalResponse:
+    course_row = resolve_course_row(conn, course_id)
+    if course_row is None:
+        raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
+
+    real_course_id = str(course_row["id"])
+    node_rows = conn.execute(
+        "SELECT id, title, summary FROM course_nodes WHERE course_id = ?;",
+        (real_course_id,),
+    ).fetchall()
+    nodes_by_id = {
+        str(r["id"]): {"id": str(r["id"]), "title": str(r["title"]), "summary": str(r["summary"] or "")}
+        for r in node_rows
+    }
+
+    answers_by_prompt = {str(a.prompt_id): str(a.text or "") for a in req.answers}
+    questions_dicts = [q.model_dump() for q in req.questions]
+
+    eval_res = evaluate_day_check_with_ai(
+        course_title=course_row["title"],
+        engine_type=course_row["engine_type"] or "concept_tree",
+        day_label=req.day_label,
+        questions=questions_dicts,
+        answers_by_prompt=answers_by_prompt,
+        nodes_by_id=nodes_by_id,
+        preferred_provider=_profile_ai_provider(conn),
+    )
+
+    return DayCheckEvalResponse(
+        score=float(eval_res["score"]),
+        passed=bool(eval_res["passed"]),
+        summary=str(eval_res["summary"]),
+        weak_nodes=[DayCheckWeakNode.model_validate(w) for w in (eval_res.get("weak_nodes") or [])],
+        recommend_extra_round=bool(eval_res.get("recommend_extra_round", False)),
+        provider=str(eval_res.get("provider") or "local_fallback"),
     )
 
 

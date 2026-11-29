@@ -17,6 +17,7 @@ class NodeProgress(BaseModel):
     best_score: float = Field(default=0.0, ge=0.0, le=10.0)
     last_score: float | None = None
     last_practiced_at: str | None = None
+    consecutive_fails: int = Field(default=0, ge=0)
 
 
 class CourseTreeResponse(BaseModel):
@@ -73,6 +74,9 @@ class EvaluateResponse(BaseModel):
     evaluated_by: str = "local_fallback"
     prompt_reviews: list[PromptReviewItem] = Field(default_factory=list)
     routing_suggestion: str | None = None
+    demoted: bool = False
+    demotion_warning: bool = False
+    questions_upgraded: bool = False
 
 
 class RegenerateStoryResponse(BaseModel):
@@ -148,6 +152,7 @@ class ExamRouteRequest(BaseModel):
     hours_per_day: float = Field(default=3.0, ge=0.5, le=14.0)
     goal: str = Field(default="", max_length=400)
     exam_topics: str = Field(default="", max_length=4000)
+    extra_round: bool = False
 
 
 class ExamRouteStep(BaseModel):
@@ -165,6 +170,7 @@ class ExamRouteDay(BaseModel):
     date: str
     focus: str
     steps: list[ExamRouteStep] = Field(default_factory=list)
+    total_minutes: int = Field(default=0, ge=0)
 
 
 class ExamRouteResponse(BaseModel):
@@ -181,6 +187,48 @@ class ExamRouteResponse(BaseModel):
     uncovered_topics: list[str] = Field(default_factory=list)
     provider: str = "local_fallback"
     updated_at: str
+
+
+class DayCheckRequest(BaseModel):
+    node_ids: list[str] = Field(default_factory=list)
+    day_label: str = "Día actual"
+
+
+class DayCheckQuestion(BaseModel):
+    id: str
+    node_id: str
+    node_title: str
+    question: str
+    challenge_type: str = "concept"
+    rubric_points: list[str] = Field(default_factory=list)
+
+
+class DayCheckResponse(BaseModel):
+    day_label: str
+    questions: list[DayCheckQuestion]
+    provider: str = "local_fallback"
+
+
+class DayCheckEvalRequest(BaseModel):
+    day_label: str = "Día actual"
+    questions: list[DayCheckQuestion]
+    answers: list[AnswerItem]
+
+
+class DayCheckWeakNode(BaseModel):
+    node_id: str
+    title: str
+    reason: str
+    suggested_minutes: int = Field(default=15, ge=5, le=60)
+
+
+class DayCheckEvalResponse(BaseModel):
+    score: float
+    passed: bool
+    summary: str
+    weak_nodes: list[DayCheckWeakNode] = Field(default_factory=list)
+    recommend_extra_round: bool = False
+    provider: str = "local_fallback"
 
 
 StoryboardVariant = Literal[

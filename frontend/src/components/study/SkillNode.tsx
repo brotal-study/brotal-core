@@ -1,5 +1,5 @@
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
-import { Clock, Compass, Dumbbell, FlaskConical, Sprout, Trophy } from 'lucide-react'
+import { Award, Clock, Compass, Dumbbell, FlaskConical, Sprout, Trophy } from 'lucide-react'
 import { inCooldown, type NodeProgress, type PackNode } from '../../api/study'
 import { formatRemaining, LEVEL_STYLE } from './studyUtils'
 
@@ -64,24 +64,35 @@ export default function SkillNode({ data }: NodeProps<SkillFlowNode>) {
   const cooling = inCooldown(progress, now)
   const remaining = cooling ? new Date(progress.next_review_at!).getTime() - now : 0
   const isPractice = node.branch === 'practice'
+  const isMastered = progress.mastery_level >= 3
 
-  const baseTone = isPractice
-    ? 'border-l-amber-500 bg-amber-50/40 dark:border-l-amber-400 dark:bg-amber-950/20'
-    : `${lvl.accent} bg-white dark:bg-slate-900`
+  const baseTone = isMastered
+    ? 'border-l-amber-500 bg-gradient-to-br from-amber-50/80 via-white to-amber-50/40 dark:border-l-amber-400 dark:from-amber-950/35 dark:via-slate-900 dark:to-amber-950/20'
+    : isPractice
+      ? 'border-l-amber-500 bg-amber-50/40 dark:border-l-amber-400 dark:bg-amber-950/20'
+      : `${lvl.accent} bg-white dark:bg-slate-900`
 
   const selectionTone = selected
-    ? isPractice
-      ? 'border-amber-600 ring-2 ring-amber-500/50 dark:border-amber-400 dark:ring-amber-400/40'
-      : 'border-indigo-600 ring-2 ring-indigo-500/40 dark:border-indigo-300 dark:ring-indigo-400/40'
-    : inPath
-      ? 'border-indigo-500 ring-2 ring-indigo-400/35 dark:border-indigo-400 dark:ring-indigo-400/30'
+    ? isMastered
+      ? 'border-amber-400 ring-2 ring-amber-400/60 dark:border-amber-400 dark:ring-amber-400/50'
       : isPractice
-        ? 'border-amber-300/90 dark:border-amber-700/80'
-        : 'border-slate-300 dark:border-slate-700'
+        ? 'border-amber-600 ring-2 ring-amber-500/50 dark:border-amber-400 dark:ring-amber-400/40'
+        : 'border-indigo-600 ring-2 ring-indigo-500/40 dark:border-indigo-300 dark:ring-indigo-400/40'
+    : isMastered
+      ? 'border-amber-400 dark:border-amber-400'
+      : inPath
+        ? 'border-indigo-500 ring-2 ring-indigo-400/35 dark:border-indigo-400 dark:ring-indigo-400/30'
+        : isPractice
+          ? 'border-amber-300/90 dark:border-amber-700/80'
+          : 'border-slate-300 dark:border-slate-700'
+
+  const shadowTone = isMastered
+    ? 'shadow-[0_0_20px_rgba(245,158,11,0.32)] hover:shadow-[0_0_24px_rgba(245,158,11,0.42)] dark:shadow-[0_0_22px_rgba(251,191,36,0.28)] dark:hover:shadow-[0_0_26px_rgba(251,191,36,0.38)]'
+    : 'shadow-sm hover:shadow-md'
 
   return (
     <div
-      className={`w-64 rounded-lg border border-l-4 p-3 text-left shadow-sm transition hover:shadow-md ${baseTone} ${selectionTone} ${
+      className={`w-64 rounded-lg border border-l-4 p-3 text-left transition ${baseTone} ${selectionTone} ${shadowTone} ${
         dimmed ? 'opacity-40 hover:opacity-90' : ''
       }`}
     >
@@ -119,9 +130,16 @@ export default function SkillNode({ data }: NodeProps<SkillFlowNode>) {
           )}
           <span className="truncate">{node.block}</span>
         </span>
-        <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ${lvl.pill}`}>
-          {progress.mastery_level}/3
-        </span>
+        {isMastered ? (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/80 bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-400/70 dark:bg-amber-900/60 dark:text-amber-200">
+            <Award size={12} className="shrink-0 text-amber-600 dark:text-amber-300" />
+            3/3 · Dominado
+          </span>
+        ) : (
+          <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ${lvl.pill}`}>
+            {progress.mastery_level}/3
+          </span>
+        )}
       </div>
 
       <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -144,7 +162,11 @@ export default function SkillNode({ data }: NodeProps<SkillFlowNode>) {
           <span
             key={i}
             className={`h-1.5 flex-1 rounded-full ${
-              i <= progress.mastery_level ? lvl.bar : 'bg-slate-200 dark:bg-slate-700'
+              i <= progress.mastery_level
+                ? isMastered
+                  ? 'bg-amber-400 dark:bg-amber-400'
+                  : lvl.bar
+                : 'bg-slate-200 dark:bg-slate-700'
             }`}
           />
         ))}

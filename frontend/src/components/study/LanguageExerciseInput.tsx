@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
+  GripVertical,
   Headphones,
   Info,
   Lightbulb,
@@ -140,15 +141,20 @@ function WordOrderExercise({
   }, [shuffledTiles])
 
   const [selectedIndices, setSelectedIndices] = useState<number[]>([])
+  const [typedText, setTypedText] = useState('')
+  const [isDragOverZone, setIsDragOverZone] = useState(false)
+  const inputRef = useRef<HTMLInputElement | null>(null)
   const lastEmittedRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (lastEmittedRef.current !== null && value === lastEmittedRef.current) {
       return
     }
-    const trimmed = (value ?? '').trim()
+    const rawVal = value ?? ''
+    const trimmed = rawVal.trim()
     if (!trimmed) {
       setSelectedIndices([])
+      setTypedText('')
       lastEmittedRef.current = ''
       return
     }
@@ -156,15 +162,26 @@ function WordOrderExercise({
     const words = trimmed.split(/\s+/)
     const used = new Set<number>()
     const next: number[] = []
+    let allMatched = true
     for (const w of words) {
       const match = shuffledTiles.find((t) => !used.has(t.tileIdx) && t.word === w)
       if (match) {
         used.add(match.tileIdx)
         next.push(match.tileIdx)
+      } else {
+        allMatched = false
+        break
       }
     }
-    setSelectedIndices(next)
-    lastEmittedRef.current = next.map((idx) => tileByIdx.get(idx) ?? '').join(' ')
+    if (allMatched && next.length === words.length) {
+      setSelectedIndices(next)
+      setTypedText('')
+      lastEmittedRef.current = next.map((idx) => tileByIdx.get(idx) ?? '').join(' ')
+    } else {
+      setSelectedIndices([])
+      setTypedText(rawVal)
+      lastEmittedRef.current = rawVal
+    }
   }, [value, shuffledTiles, tileByIdx])
 
   if (tiles.length === 0) {
@@ -181,6 +198,7 @@ function WordOrderExercise({
 
   const emitSelection = (next: number[]) => {
     setSelectedIndices(next)
+    setTypedText('')
     const serialized = next
       .map((idx) => tileByIdx.get(idx) ?? '')
       .filter(Boolean)
@@ -190,6 +208,7 @@ function WordOrderExercise({
   }
 
   const handleAddTile = (tileIdx: number) => {
+    if (typedText.length > 0) return
     if (selectedIndices.includes(tileIdx)) return
     emitSelection([...selectedIndices, tileIdx])
   }
@@ -204,11 +223,32 @@ function WordOrderExercise({
   }
 
   const handleClear = () => {
-    if (selectedIndices.length === 0) return
+    if (selectedIndices.length === 0 && typedText.length === 0) return
+    setTypedText('')
     emitSelection([])
   }
 
+  const handleTypedChange = (rawNext: string) => {
+    if (selectedIndices.length > 0 && rawNext.length > 0) {
+      const prefix = selectedIndices
+        .map((idx) => tileByIdx.get(idx) ?? '')
+        .filter(Boolean)
+        .join(' ')
+      const combined = prefix ? `${prefix} ${rawNext}` : rawNext
+      setSelectedIndices([])
+      setTypedText(combined)
+      lastEmittedRef.current = combined
+      onChange(combined)
+      return
+    }
+    setTypedText(rawNext)
+    lastEmittedRef.current = rawNext
+    onChange(rawNext)
+  }
+
   const usedSet = new Set(selectedIndices)
+  const isFreeTyping = typedText.length > 0
+  const hasContent = selectedIndices.length > 0 || isFreeTyping
 
   return (
     <div
@@ -236,19 +276,21 @@ function WordOrderExercise({
             Tu oración armada
           </span>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={selectedIndices.length === 0}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <Undo2 size={11} />
-              Deshacer
-            </button>
+            {!isFreeTyping && (
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={selectedIndices.length === 0}
+                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <Undo2 size={11} />
+                Deshacer
+              </button>
+            )}
             <button
               type="button"
               onClick={handleClear}
-              disabled={selectedIndices.length === 0}
+              disabled={!hasContent}
               className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <RotateCcw size={11} />
@@ -259,21 +301,43 @@ function WordOrderExercise({
 
         <div
           aria-label={`Zona de oración pregunta ${index + 1}`}
-          tabIndex={0}
-          className="flex min-h-[54px] flex-wrap items-center gap-1.5 rounded-md border-2 border-dashed border-slate-300 bg-slate-50/70 p-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 dark:border-slate-700 dark:bg-slate-950/50"
+          onClick={() => inputRef.current?.focus()}
+          onDragOver={(e) => {
+            if (isFreeTyping) return
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+            if (!isDragOverZone) setIsDragOverZone(true)
+          }}
+          onDragLeave={() => setIsDragOverZone(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setIsDragOverZone(false)
+            if (isFreeTyping) return
+            const raw = e.dataTransfer.getData('text/plain')
+            const idx = Number.parseInt(raw, 10)
+            if (!Number.isNaN(idx)) {
+              handleAddTile(idx)
+            }
+          }}
+          className={`flex min-h-[54px] cursor-text flex-wrap items-center gap-1.5 rounded-md border-2 p-2.5 transition focus-within:ring-2 focus-within:ring-teal-500 ${
+            isDragOverZone
+              ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/40'
+              : isFreeTyping
+                ? 'border-solid border-teal-400 bg-white dark:border-teal-600 dark:bg-slate-900'
+                : 'border-dashed border-slate-300 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-950/50'
+          }`}
         >
-          {selectedIndices.length === 0 ? (
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              Haz clic en los bloques de abajo para construir la oración (usa Retroceso para deshacer).
-            </span>
-          ) : (
+          {!isFreeTyping &&
             selectedIndices.map((tileIdx) => {
               const word = tileByIdx.get(tileIdx) ?? ''
               return (
                 <button
                   key={`placed-${tileIdx}`}
                   type="button"
-                  onClick={() => handleRemoveTile(tileIdx)}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleRemoveTile(tileIdx)
+                  }}
                   title="Quitar bloque"
                   className="inline-flex items-center gap-1 rounded-md border border-teal-400 bg-teal-50 px-2.5 py-1 text-sm font-medium text-teal-950 shadow-2xs transition hover:border-rose-400 hover:bg-rose-50 hover:text-rose-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 dark:border-teal-600 dark:bg-teal-950/70 dark:text-teal-100 dark:hover:border-rose-600 dark:hover:bg-rose-950/70 dark:hover:text-rose-200"
                 >
@@ -281,42 +345,82 @@ function WordOrderExercise({
                   <X size={12} className="opacity-70" />
                 </button>
               )
-            })
-          )}
+            })}
+
+          <input
+            ref={inputRef}
+            type="text"
+            value={typedText}
+            onChange={(e) => handleTypedChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Backspace' && typedText === '' && selectedIndices.length > 0) {
+                e.preventDefault()
+                handleUndo()
+              }
+            }}
+            aria-label={`Escribir o armar oración pregunta ${index + 1}`}
+            placeholder={
+              selectedIndices.length === 0
+                ? 'Haz clic o arrastra bloques abajo, o escribe la oración aquí...'
+                : 'Sigue con bloques o escribe...'
+            }
+            className="min-w-[140px] flex-1 bg-transparent text-sm text-slate-900 placeholder:text-xs placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
+          />
         </div>
+        {isFreeTyping && (
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Escritura directa activa. Borra todo el texto si deseas volver a ver los bloques.
+          </span>
+        )}
       </div>
 
-      <div className="flex flex-col gap-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Bloques disponibles
-          </span>
-          {distractors.length > 0 && (
-            <span className="text-[11px] text-amber-700 dark:text-amber-300">
-              Nota: incluye 1-2 bloques distractores que sobran y no debes usar.
-            </span>
-          )}
-        </div>
+      <div
+        aria-hidden={isFreeTyping}
+        className={`grid transition-all duration-200 ease-out ${
+          isFreeTyping
+            ? 'pointer-events-none grid-rows-[0fr] opacity-0'
+            : 'grid-rows-[1fr] opacity-100'
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Bloques disponibles
+              </span>
+              {distractors.length > 0 && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Nota: incluye 1-2 bloques distractores que sobran y no debes usar.
+                </span>
+              )}
+            </div>
 
-        <div className="flex flex-wrap gap-1.5 rounded-md border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900/50">
-          {shuffledTiles.map((tile) => {
-            const isUsed = usedSet.has(tile.tileIdx)
-            return (
-              <button
-                key={`tray-${tile.tileIdx}`}
-                type="button"
-                disabled={isUsed}
-                onClick={() => handleAddTile(tile.tileIdx)}
-                className={`rounded-md border px-2.5 py-1 text-sm font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
-                  isUsed
-                    ? 'cursor-default border-dashed border-slate-200 bg-slate-100/60 text-slate-400 dark:border-slate-800 dark:bg-slate-800/30 dark:text-slate-600'
-                    : 'border-slate-300 bg-slate-50 text-slate-900 hover:border-teal-400 hover:bg-teal-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-teal-500 dark:hover:bg-teal-950/50'
-                }`}
-              >
-                {tile.word}
-              </button>
-            )
-          })}
+            <div className="flex flex-wrap gap-1.5 rounded-md border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900/50">
+              {shuffledTiles.map((tile) => {
+                const isUsed = usedSet.has(tile.tileIdx)
+                return (
+                  <button
+                    key={`tray-${tile.tileIdx}`}
+                    type="button"
+                    disabled={isUsed || isFreeTyping}
+                    draggable={!isUsed && !isFreeTyping}
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('text/plain', String(tile.tileIdx))
+                      e.dataTransfer.effectAllowed = 'move'
+                    }}
+                    onClick={() => handleAddTile(tile.tileIdx)}
+                    className={`rounded-md border px-2.5 py-1 text-sm font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
+                      isUsed
+                        ? 'cursor-default border-dashed border-slate-200 bg-slate-100/60 text-slate-400 dark:border-slate-800 dark:bg-slate-800/30 dark:text-slate-600'
+                        : 'cursor-grab border-slate-300 bg-slate-50 text-slate-900 hover:border-teal-400 hover:bg-teal-50 active:cursor-grabbing dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-teal-500 dark:hover:bg-teal-950/50'
+                    }`}
+                  >
+                    {tile.word}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -349,6 +453,8 @@ function CategorizeExercise({
 
   const [assignments, setAssignments] = useState<Record<number, string>>({})
   const [activeItemIdx, setActiveItemIdx] = useState<number | null>(null)
+  const [draggedItemIdx, setDraggedItemIdx] = useState<number | null>(null)
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null)
   const lastEmittedRef = useRef<string | null>(null)
 
   const serializeAssignments = (map: Record<number, string>): string => {
@@ -440,13 +546,26 @@ function CategorizeExercise({
   const unassignedItems = shuffledItems.filter((it) => assignments[it.itemIdx] === undefined)
   const assignedCount = shuffledItems.length - unassignedItems.length
 
+  const resolveDraggedIdx = (e: DragEvent): number | null => {
+    if (draggedItemIdx !== null) return draggedItemIdx
+    const raw = e.dataTransfer.getData('text/plain')
+    const parsed = Number.parseInt(raw, 10)
+    return Number.isNaN(parsed) ? null : parsed
+  }
+
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-slate-600 dark:text-slate-300">
+        <span
+          className={`text-xs ${
+            activeItemIdx !== null
+              ? 'font-medium text-indigo-700 dark:text-indigo-300'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
+        >
           {activeItemIdx !== null
-            ? 'Ahora haz clic en una categoría para asignar el bloque seleccionado.'
-            : 'Selecciona un bloque abajo y asígnalo a su categoría correspondiente.'}
+            ? 'Haz clic en una categoría para ubicarla'
+            : 'Arrastra cada tarjeta a su categoría o haz clic para seleccionarla y ubicarla.'}
         </span>
         <div className="flex items-center gap-2">
           <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -471,7 +590,8 @@ function CategorizeExercise({
       >
         {categories.map((cat) => {
           const catItems = shuffledItems.filter((it) => assignments[it.itemIdx] === cat)
-          const isTarget = activeItemIdx !== null
+          const isClickTarget = activeItemIdx !== null
+          const isDragOver = dragOverTarget === cat
           return (
             <div
               key={cat}
@@ -480,51 +600,75 @@ function CategorizeExercise({
                   assignItem(activeItemIdx, cat)
                 }
               }}
-              className={`flex min-h-[96px] flex-col gap-2 rounded-md border p-2.5 transition ${
-                isTarget
-                  ? 'cursor-pointer border-teal-400 bg-teal-50/50 ring-1 ring-teal-400/50 hover:bg-teal-50 dark:border-teal-600 dark:bg-teal-950/35 dark:hover:bg-teal-950/60'
-                  : 'border-slate-200 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-950/40'
+              onDragOver={(e) => {
+                e.preventDefault()
+                e.dataTransfer.dropEffect = 'move'
+                if (dragOverTarget !== cat) setDragOverTarget(cat)
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setDragOverTarget((cur) => (cur === cat ? null : cur))
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault()
+                const idx = resolveDraggedIdx(e)
+                setDragOverTarget(null)
+                setDraggedItemIdx(null)
+                if (idx !== null) {
+                  assignItem(idx, cat)
+                }
+              }}
+              className={`flex min-h-[96px] flex-col gap-2 rounded-md border-2 p-2.5 transition ${
+                isDragOver
+                  ? 'border-indigo-500 bg-indigo-50/75 ring-2 ring-indigo-400/50 dark:border-indigo-400 dark:bg-indigo-950/55 dark:ring-indigo-400/40'
+                  : isClickTarget
+                    ? 'cursor-pointer border-indigo-400 bg-indigo-50/40 hover:border-indigo-500 hover:bg-indigo-50/80 dark:border-indigo-600 dark:bg-indigo-950/30 dark:hover:border-indigo-400 dark:hover:bg-indigo-950/55'
+                    : 'border-slate-200 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-950/40'
               }`}
             >
               <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-1.5 dark:border-slate-700/80">
                 <span className="break-words text-xs font-semibold text-slate-900 dark:text-slate-100">
                   {cat}
                 </span>
-                {isTarget ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      if (activeItemIdx !== null) assignItem(activeItemIdx, cat)
-                    }}
-                    className="shrink-0 rounded bg-teal-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-teal-500 dark:bg-teal-500 dark:text-slate-950"
-                  >
-                    Asignar aquí
-                  </button>
-                ) : (
-                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                    {catItems.length}
-                  </span>
-                )}
+                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                  {catItems.length}
+                </span>
               </div>
 
               <div className="flex flex-wrap gap-1.5">
                 {catItems.length === 0 ? (
                   <span className="text-[11px] italic text-slate-400 dark:text-slate-500">
-                    Sin elementos
+                    {isDragOver
+                      ? 'Suelta aquí'
+                      : isClickTarget
+                        ? 'Haz clic para ubicar aquí'
+                        : 'Sin elementos'}
                   </span>
                 ) : (
                   catItems.map((it) => (
                     <button
                       key={`assigned-${it.itemIdx}`}
                       type="button"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData('text/plain', String(it.itemIdx))
+                        e.dataTransfer.effectAllowed = 'move'
+                        setDraggedItemIdx(it.itemIdx)
+                        setActiveItemIdx(null)
+                      }}
+                      onDragEnd={() => {
+                        setDraggedItemIdx(null)
+                        setDragOverTarget(null)
+                      }}
                       onClick={(e) => {
                         e.stopPropagation()
                         unassignItem(it.itemIdx)
                       }}
-                      title="Quitar de esta categoría"
-                      className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-800 hover:border-rose-400 hover:bg-rose-50 hover:text-rose-900 dark:border-indigo-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:border-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-200"
+                      title="Haz clic para devolver al banco o arrastra a otra categoría"
+                      className="inline-flex cursor-grab items-center gap-1 rounded border border-indigo-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-800 transition hover:border-rose-400 hover:bg-rose-50 hover:text-rose-900 active:cursor-grabbing dark:border-indigo-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:border-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-200"
                     >
+                      <GripVertical size={11} className="shrink-0 opacity-50" />
                       <span>{it.label}</span>
                       <X size={11} className="opacity-70" />
                     </button>
@@ -540,7 +684,32 @@ function CategorizeExercise({
         <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
           Bloques por asignar
         </span>
-        <div className="flex flex-wrap gap-2 rounded-md border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900/50">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+            if (dragOverTarget !== '__bank__') setDragOverTarget('__bank__')
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOverTarget((cur) => (cur === '__bank__' ? null : cur))
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            const idx = resolveDraggedIdx(e)
+            setDragOverTarget(null)
+            setDraggedItemIdx(null)
+            if (idx !== null && assignments[idx] !== undefined) {
+              unassignItem(idx)
+            }
+          }}
+          className={`flex min-h-[48px] flex-wrap items-center gap-2 rounded-md border-2 p-2.5 transition ${
+            dragOverTarget === '__bank__'
+              ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/40'
+              : 'border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900/50'
+          }`}
+        >
           {unassignedItems.length === 0 ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
               <CheckCircle2 size={14} />
@@ -549,38 +718,35 @@ function CategorizeExercise({
           ) : (
             unassignedItems.map((it) => {
               const isSelected = activeItemIdx === it.itemIdx
+              const isDragging = draggedItemIdx === it.itemIdx
               return (
-                <div
+                <button
                   key={`pool-${it.itemIdx}`}
-                  className={`flex flex-wrap items-center gap-1 rounded-md border p-1 transition ${
-                    isSelected
-                      ? 'border-teal-500 bg-teal-50/70 ring-1 ring-teal-500 dark:border-teal-400 dark:bg-teal-950/50'
-                      : 'border-slate-300 bg-slate-50 dark:border-slate-600 dark:bg-slate-800'
+                  type="button"
+                  draggable
+                  aria-pressed={isSelected}
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData('text/plain', String(it.itemIdx))
+                    e.dataTransfer.effectAllowed = 'move'
+                    setDraggedItemIdx(it.itemIdx)
+                    setActiveItemIdx(null)
+                  }}
+                  onDragEnd={() => {
+                    setDraggedItemIdx(null)
+                    setDragOverTarget(null)
+                  }}
+                  onClick={() => setActiveItemIdx(isSelected ? null : it.itemIdx)}
+                  className={`inline-flex cursor-grab items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 active:cursor-grabbing ${
+                    isDragging
+                      ? 'opacity-50'
+                      : isSelected
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-400/50 dark:border-indigo-400 dark:bg-indigo-950/60 dark:text-indigo-100'
+                        : 'border-slate-300 bg-slate-50 text-slate-900 hover:border-indigo-400 hover:bg-indigo-50/50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/40'
                   }`}
                 >
-                  <button
-                    type="button"
-                    aria-pressed={isSelected}
-                    onClick={() => setActiveItemIdx(isSelected ? null : it.itemIdx)}
-                    className="rounded px-2 py-0.5 text-xs font-medium text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 dark:text-slate-100"
-                  >
-                    {it.label}
-                  </button>
-                  {isSelected && (
-                    <div className="flex flex-wrap items-center gap-1 border-l border-teal-300 pl-1.5 dark:border-teal-700">
-                      {categories.map((cat) => (
-                        <button
-                          key={`quick-${it.itemIdx}-${cat}`}
-                          type="button"
-                          onClick={() => assignItem(it.itemIdx, cat)}
-                          className="rounded bg-teal-700 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-teal-600 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
-                        >
-                          {cat}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                  <GripVertical size={12} className="shrink-0 opacity-50" />
+                  <span>{it.label}</span>
+                </button>
               )
             })
           )}

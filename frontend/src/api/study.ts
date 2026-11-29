@@ -54,6 +54,7 @@ export interface NodeProgress {
   best_score: number
   last_score: number | null
   last_practiced_at: string | null
+  consecutive_fails?: number
 }
 
 export interface CourseTree {
@@ -66,9 +67,14 @@ export interface CourseTree {
   progress: Record<string, NodeProgress>
 }
 
+export interface AnswerItem {
+  prompt_id: string
+  text: string
+}
+
 export interface EvaluateRequest {
   /** Respuestas por id de pregunta, en el orden mezclado en que se respondieron. */
-  answers: { prompt_id: string; text: string }[]
+  answers: AnswerItem[]
   cooldown_mode: CooldownMode
   /** Puntos de rubrica marcados como cubiertos (`${prompt_id}::${indice}`). Si se omite, evalua con IA en backend. */
   covered_points?: string[]
@@ -108,6 +114,9 @@ export interface EvaluateResponse {
   evaluated_by?: string
   prompt_reviews?: PromptReviewItem[]
   routing_suggestion?: string | null
+  demoted?: boolean
+  demotion_warning?: boolean
+  questions_upgraded?: boolean
 }
 
 export interface RegenerateStoryResponse {
@@ -211,6 +220,49 @@ export interface ExamRouteRequest {
   hours_per_day: number
   goal?: string
   exam_topics?: string
+  extra_round?: boolean
+}
+
+export interface DayCheckRequest {
+  node_ids: string[]
+  day_label?: string
+}
+
+export interface DayCheckQuestion {
+  id: string
+  node_id: string
+  node_title: string
+  question: string
+  challenge_type: string
+  rubric_points: string[]
+}
+
+export interface DayCheckResponse {
+  day_label: string
+  questions: DayCheckQuestion[]
+  provider: string
+}
+
+export interface DayCheckEvalRequest {
+  day_label: string
+  questions: DayCheckQuestion[]
+  answers: AnswerItem[]
+}
+
+export interface DayCheckWeakNode {
+  node_id: string
+  title: string
+  reason: string
+  suggested_minutes: number
+}
+
+export interface DayCheckEvalResponse {
+  score: number
+  passed: boolean
+  summary: string
+  weak_nodes: DayCheckWeakNode[]
+  recommend_extra_round: boolean
+  provider: string
 }
 
 export interface ExamRouteStep {
@@ -549,6 +601,34 @@ export async function generateExamRoute(
     method: 'POST',
     body: JSON.stringify(req),
   })
+}
+
+/** POST /api/v1/courses/{course_id}/exam-route/day-check -> genera control integrador del dia. */
+export async function generateDayCheck(
+  courseId: string,
+  req: DayCheckRequest,
+): Promise<DayCheckResponse> {
+  return api<DayCheckResponse>(
+    `/api/v1/courses/${encodeURIComponent(courseId)}/exam-route/day-check`,
+    {
+      method: 'POST',
+      body: JSON.stringify(req),
+    },
+  )
+}
+
+/** POST /api/v1/courses/{course_id}/exam-route/day-check/evaluate -> evalua control integrador del dia. */
+export async function evaluateDayCheck(
+  courseId: string,
+  req: DayCheckEvalRequest,
+): Promise<DayCheckEvalResponse> {
+  return api<DayCheckEvalResponse>(
+    `/api/v1/courses/${encodeURIComponent(courseId)}/exam-route/day-check/evaluate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(req),
+    },
+  )
 }
 
 export async function fetchNodeTtsTimings(

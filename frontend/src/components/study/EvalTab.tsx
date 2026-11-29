@@ -25,6 +25,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Lock,
   MessageCircle,
   MessageSquare,
   Mic,
@@ -34,8 +35,10 @@ import {
   SearchCheck,
   Send,
   Shuffle,
+  Sparkles,
   Square,
   Terminal,
+  TrendingDown,
   Volume2,
   Wrench,
 } from 'lucide-react'
@@ -399,6 +402,21 @@ export default function EvalTab({
   const [accent, setAccent] = useState<TtsAccent>('us')
 
   useEffect(() => {
+    if (progress.mastery_level >= 2) {
+      setSupportLevel('exam')
+    } else if (progress.mastery_level === 1 && supportLevel === 'guided') {
+      setSupportLevel('transition')
+    }
+  }, [progress.mastery_level, supportLevel])
+
+  const effectiveSupportLevel: SupportLevel =
+    progress.mastery_level >= 2
+      ? 'exam'
+      : progress.mastery_level === 1 && supportLevel === 'guided'
+        ? 'transition'
+        : supportLevel
+
+  useEffect(() => {
     setOrder(shuffled(node.id, node.eval_prompts))
     setAnswers(buildInitialAnswers(node.eval_prompts))
   }, [node.id, node.eval_prompts])
@@ -601,26 +619,51 @@ export default function EvalTab({
                 role="radiogroup"
                 aria-label="Nivel de apoyo Language Studio"
               >
-                {SUPPORT_LEVELS.map((lvl) => (
-                  <button
-                    key={lvl.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={supportLevel === lvl.id}
-                    title={lvl.detail}
-                    onClick={() => setSupportLevel(lvl.id)}
-                    className={`rounded px-2.5 py-1 text-xs font-medium transition ${
-                      supportLevel === lvl.id
-                        ? 'bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950'
-                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {lvl.label}
-                  </button>
-                ))}
+                {SUPPORT_LEVELS.map((lvl) => {
+                  const isDisabled =
+                    (lvl.id === 'guided' && progress.mastery_level >= 1) ||
+                    (lvl.id === 'transition' && progress.mastery_level >= 2)
+                  const tooltip =
+                    lvl.id === 'guided' && progress.mastery_level >= 1
+                      ? 'Solo disponible en nivel 0/3'
+                      : lvl.id === 'transition' && progress.mastery_level >= 2
+                        ? 'Nivel final: sin pistas'
+                        : lvl.detail
+                  const isActive = effectiveSupportLevel === lvl.id
+                  return (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isActive}
+                      disabled={isDisabled}
+                      title={tooltip}
+                      onClick={() => {
+                        if (!isDisabled) setSupportLevel(lvl.id)
+                      }}
+                      className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition ${
+                        isActive
+                          ? 'bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950'
+                          : isDisabled
+                            ? 'cursor-not-allowed text-slate-400 opacity-50 dark:text-slate-600'
+                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {isDisabled && <Lock size={11} className="shrink-0" />}
+                      {lvl.label}
+                    </button>
+                  )
+                })}
               </div>
-              <span className="text-[11px] text-teal-800 dark:text-teal-300">
-                {SUPPORT_LEVELS.find((s) => s.id === supportLevel)?.detail}
+              <span className="inline-flex items-center gap-1 text-[11px] text-teal-800 dark:text-teal-300">
+                {progress.mastery_level >= 2 ? (
+                  <>
+                    <Lock size={11} className="shrink-0" />
+                    Nivel final: sin pistas · Audio 1.0x
+                  </>
+                ) : (
+                  SUPPORT_LEVELS.find((s) => s.id === effectiveSupportLevel)?.detail
+                )}
               </span>
             </div>
           )}
@@ -634,7 +677,7 @@ export default function EvalTab({
               onChange={(nextValue) => setAnswers((a) => ({ ...a, [q.id]: nextValue }))}
               courseId={effectiveCourseId}
               engineType={effectiveEngineType}
-              supportLevel={supportLevel}
+              supportLevel={effectiveSupportLevel}
               accent={accent}
               onAccentChange={setAccent}
             />
@@ -830,7 +873,7 @@ function Result({
   const [quickQuestion, setQuickQuestion] = useState('')
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [showAll, setShowAll] = useState(false)
-  const [openSolutions, setOpenSolutions] = useState<Record<string, boolean>>({})
+  const [collapsedSolutions, setCollapsedSolutions] = useState<Record<string, boolean>>({})
 
   const p = result.progress
   const cooling = inCooldown(p, now)
@@ -860,8 +903,10 @@ function Result({
     } else {
       message = `Práctica registrada en Reps — el cooldown ya terminó; tu próxima aprobación contará para ${p.mastery_level + 1}/3.`
     }
+  } else if (result.demoted) {
+    message = `No alcanza ${PASS_SCORE.toFixed(1)}. Tu nivel bajó a ${p.mastery_level}/3 para consolidar la base.`
   } else {
-    message = `No alcanza ${PASS_SCORE.toFixed(1)}. Tu nivel (${p.mastery_level}/3) no baja; repasa lo que faltó y reintenta.`
+    message = `No alcanza ${PASS_SCORE.toFixed(1)}. Repasa lo que faltó y reintenta (nivel actual: ${p.mastery_level}/3).`
   }
 
   const getQuestionStatus = (q: EvalPrompt): PromptReviewStatus => {
@@ -878,7 +923,7 @@ function Result({
   }
 
   const toggleSolution = (promptId: string) => {
-    setOpenSolutions((prev) => ({ ...prev, [promptId]: !prev[promptId] }))
+    setCollapsedSolutions((prev) => ({ ...prev, [promptId]: !prev[promptId] }))
   }
 
   const buildCorrectionBanner = () => {
@@ -919,6 +964,39 @@ function Result({
           <div className="break-words text-sm">{message}</div>
         </div>
       </div>
+
+      {result.demotion_warning && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950 dark:border-amber-700/80 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="break-words font-medium">
+            1/2 fallos: repasa antes de reintentar; otro fallo bajará 1 nivel para reforzar la base.
+          </span>
+        </div>
+      )}
+
+      {result.demoted && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-md border border-rose-300 bg-rose-50/90 px-3 py-2.5 text-xs text-rose-950 dark:border-rose-800/80 dark:bg-rose-950/45 dark:text-rose-200"
+        >
+          <TrendingDown size={15} className="mt-0.5 shrink-0 text-rose-600 dark:text-rose-400" />
+          <span className="break-words font-medium">
+            2 fallos seguidos: bajaste 1 nivel para consolidar la base. Puedes reintentar de inmediato.
+          </span>
+        </div>
+      )}
+
+      {result.questions_upgraded && (
+        <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/35 dark:text-emerald-200">
+          <Sparkles size={14} className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span className="break-words">
+            Preguntas renovadas al siguiente nivel de dificultad para tu próximo repaso.
+          </span>
+        </div>
+      )}
 
       {result.routing_suggestion && (
         <div className="flex items-start gap-2.5 rounded-md border border-indigo-200 bg-indigo-50/75 px-3 py-2.5 text-xs text-indigo-950 dark:border-indigo-800/80 dark:bg-indigo-950/40 dark:text-indigo-200">
@@ -1087,7 +1165,7 @@ function Result({
 
               const codeFixes = rev?.code_fixes ?? []
               const correctedSolution = rev?.corrected_solution?.trim() || null
-              const isSolutionOpen = Boolean(openSolutions[q.id])
+              const isSolutionOpen = !collapsedSolutions[q.id]
 
               const statusBadge =
                 st === 'passed'
