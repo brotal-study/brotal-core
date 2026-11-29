@@ -234,6 +234,8 @@ export interface IngestLocalResponse {
   sampled_chars?: number
   coverage_pct?: number
   coverage_warning?: string | null
+  multi_pass?: boolean
+  batches_processed?: number
 }
 
 /** POST /api/v1/courses/ingest-local (multipart/form-data) */

@@ -59,16 +59,6 @@ export default function IngestModal({
   const [engineType, setEngineType] = useState<IngestEngineType>('auto')
   const [existingFilesCount, setExistingFilesCount] = useState(0)
   const [busy, setBusy] = useState(false)
-  const ingestProgress = useTimedProgress(
-    busy,
-    [
-      { atPct: 0, label: 'Extrayendo texto y secciones de tus archivos...' },
-      { atPct: 24, label: 'Indexando contenido completo en SQLite FTS5...' },
-      { atPct: 48, label: 'Diseñando el árbol de estudio y talleres con IA...' },
-      { atPct: 80, label: 'Validando ejercicios y guardando el ramo...' },
-    ],
-    22000,
-  )
   const [elapsedSec, setElapsedSec] = useState(0)
   const [err, setErr] = useState<string | null>(null)
   const [result, setResult] = useState<IngestLocalResponse | null>(null)
@@ -82,6 +72,29 @@ export default function IngestModal({
   )
   const hasExistingContent =
     Boolean(targetCode && installedPacks[targetCode]) || hasTreeNodes || existingFilesCount > 0
+
+  const effectiveMode: IngestMode = hasExistingContent ? mode : 'replace'
+  const totalSelectedBytes = files.reduce((acc, f) => acc + f.size, 0)
+  const showLargeBatchTip =
+    effectiveMode === 'replace' && (files.length >= 6 || totalSelectedBytes > 4 * 1024 * 1024)
+
+  const ingestProgress = useTimedProgress(
+    busy,
+    showLargeBatchTip
+      ? [
+          { atPct: 0, label: 'Extrayendo texto y secciones de tus archivos...' },
+          { atPct: 18, label: 'Indexando contenido completo en SQLite FTS5...' },
+          { atPct: 36, label: 'Sintetizando bloques temáticos por lotes con IA (Multi-Pasada)...' },
+          { atPct: 82, label: 'Ensamblando el árbol en columnas y guardando el ramo...' },
+        ]
+      : [
+          { atPct: 0, label: 'Extrayendo texto y secciones de tus archivos...' },
+          { atPct: 24, label: 'Indexando contenido completo en SQLite FTS5...' },
+          { atPct: 48, label: 'Diseñando el árbol de estudio y talleres con IA...' },
+          { atPct: 80, label: 'Validando ejercicios y guardando el ramo...' },
+        ],
+    showLargeBatchTip ? 45000 : 22000,
+  )
 
   useEffect(() => {
     if (open) {
@@ -126,10 +139,6 @@ export default function IngestModal({
   if (!open) return null
 
   const activeStep = elapsedSec < 2 ? 1 : elapsedSec < 4 ? 2 : 3
-  const effectiveMode: IngestMode = hasExistingContent ? mode : 'replace'
-  const totalSelectedBytes = files.reduce((acc, f) => acc + f.size, 0)
-  const showLargeBatchTip =
-    effectiveMode === 'replace' && (files.length >= 6 || totalSelectedBytes > 4 * 1024 * 1024)
 
   const onFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(e.target.files ?? [])
@@ -436,13 +445,13 @@ export default function IngestModal({
                 >
                   <Info size={14} className="mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
                   <span>
-                    Sugerencia: seleccionaste {files.length} archivo(s) (
+                    Seleccionaste {files.length} archivo(s) (
                     {totalSelectedBytes >= 1024 * 1024
                       ? `${(totalSelectedBytes / (1024 * 1024)).toFixed(1)} MB`
                       : `${Math.max(1, Math.round(totalSelectedBytes / 1024))} KB`}
-                    ). Todo el texto se indexará completo en el buscador y Chat Tutor, pero para máxima profundidad por
-                    unidad (especialmente antes de publicar como Pack) conviene subir en tandas usando{' '}
-                    <strong>Agregar al árbol</strong>.
+                    ). Brotal activará automáticamente <strong>Ingesta Multi-Pasada por bloques</strong> para maximizar
+                    la cobertura real del árbol en columnas paralelas (y siempre podrás sumar material nuevo más adelante
+                    con <strong>Agregar al árbol</strong>).
                   </span>
                 </div>
               )}
@@ -462,7 +471,9 @@ export default function IngestModal({
                     2. Indexando secciones en SQLite FTS5
                   </li>
                   <li className={activeStep >= 3 ? 'font-semibold' : 'opacity-60'}>
-                    3. Generando árbol y exámenes con IA...
+                    {showLargeBatchTip
+                      ? '3. Sintetizando bloques con IA (Multi-Pasada) y ensamblando el árbol...'
+                      : '3. Generando árbol y exámenes con IA...'}
                   </li>
                 </ol>
               </div>
@@ -514,6 +525,15 @@ export default function IngestModal({
                   </strong>{' '}
                   · IA: <code className="font-mono">{result.provider}</code> · Modo:{' '}
                   <strong>{result.mode === 'append' ? 'Incremental (progreso conservado)' : 'Árbol completo'}</strong>
+                  {result.multi_pass && (
+                    <>
+                      {' '}
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 dark:border-emerald-700 dark:bg-emerald-900/70 dark:text-emerald-100">
+                        <Layers size={11} className="shrink-0" />
+                        Multi-Pasada ({result.batches_processed ?? 2} bloques)
+                      </span>
+                    </>
+                  )}
                   {typeof result.coverage_pct === 'number' && (
                     <>
                       {' '}

@@ -1659,6 +1659,121 @@ def _sample_chunks_balanced(
     return digest_text
 
 
+def _natural_sort_key(text: str) -> tuple[tuple[tuple[int, int | str], ...], str]:
+    """Clave de orden natural numerico ('01', '02', ..., '10', '11') sin errores de comparacion de tipos."""
+    parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.lower())
+        for tok in re.split(r"(\d+)", text)
+        if tok
+    )
+    return (parts, text.lower())
+
+
+def _group_chunks_into_batches(
+    chunks: list[ExtractedChunk],
+    *,
+    batch_max_chunks: int = 55,
+    batch_max_chars: int = 34000,
+    max_batches: int = 6,
+) -> list[list[ExtractedChunk]]:
+    """Agrupa chunks en 1..max_batches lotes contiguos preservando orden natural numerico de archivos."""
+    if not chunks:
+        return []
+
+    by_file: dict[str, list[ExtractedChunk]] = {}
+    for ch in chunks:
+        by_file.setdefault(ch.source_file, []).append(ch)
+
+    sorted_filenames = sorted(by_file.keys(), key=_natural_sort_key)
+    file_groups: list[list[ExtractedChunk]] = [by_file[fname] for fname in sorted_filenames]
+    ordered_chunks: list[ExtractedChunk] = [c for grp in file_groups for c in grp]
+
+    total_chunks = len(ordered_chunks)
+    total_chars = sum(len(c.content) for c in ordered_chunks)
+    if total_chunks <= batch_max_chunks and total_chars <= batch_max_chars:
+        return [ordered_chunks]
+
+    # Construir unidades atomicas: archivos intactos si caben en 1 lote, o sub-tramos contiguos si un archivo es gigante
+    units: list[list[ExtractedChunk]] = []
+    for grp in file_groups:
+        g_chars = sum(len(c.content) for c in grp)
+        if len(grp) <= batch_max_chunks and g_chars <= batch_max_chars:
+            units.append(grp)
+        else:
+            sub: list[ExtractedChunk] = []
+            sub_chars = 0
+            for ch in grp:
+                ch_len = len(ch.content)
+                if sub and (len(sub) + 1 > batch_max_chunks or sub_chars + ch_len > batch_max_chars):
+                    units.append(sub)
+                    sub = [ch]
+                    sub_chars = ch_len
+                else:
+                    sub.append(ch)
+                    sub_chars += ch_len
+            if sub:
+                units.append(sub)
+
+    # Empaquetado contiguo respetando batch_max_chunks y batch_max_chars
+    batches: list[list[ExtractedChunk]] = []
+    cur_batch: list[ExtractedChunk] = []
+    cur_chars = 0
+    for unit in units:
+        u_chunks = len(unit)
+        u_chars = sum(len(c.content) for c in unit)
+        if cur_batch and (
+            len(cur_batch) + u_chunks > batch_max_chunks
+            or cur_chars + u_chars > batch_max_chars
+        ):
+            batches.append(cur_batch)
+            cur_batch = list(unit)
+            cur_chars = u_chars
+        else:
+            cur_batch.extend(unit)
+            cur_chars += u_chars
+    if cur_batch:
+        batches.append(cur_batch)
+
+    if len(batches) <= max_batches:
+        return batches
+
+    # Si supera max_batches (> ~204k chars), repartir equitativamente entre max_batches lotes contiguos
+    items: list[list[ExtractedChunk]] = (
+        file_groups if len(file_groups) >= max_batches else [[c] for c in ordered_chunks]
+    )
+    n_items = len(items)
+    item_weights = [max(1, sum(len(c.content) for c in it)) for it in items]
+    rem_weight = sum(item_weights)
+    balanced: list[list[ExtractedChunk]] = []
+    idx = 0
+    for b in range(max_batches):
+        buckets_left = max_batches - b
+        if buckets_left == 1:
+            tail = [c for it in items[idx:] for c in it]
+            if tail:
+                balanced.append(tail)
+            break
+        target = rem_weight / buckets_left
+        bucket: list[ExtractedChunk] = []
+        bucket_w = 0
+        while idx <= n_items - buckets_left:
+            w = item_weights[idx]
+            if (
+                bucket
+                and bucket_w + w > target
+                and (bucket_w >= target * 0.65 or (target - bucket_w) < (bucket_w + w - target))
+            ):
+                break
+            bucket.extend(items[idx])
+            bucket_w += w
+            rem_weight -= w
+            idx += 1
+        if bucket:
+            balanced.append(bucket)
+
+    return balanced
+
+
 def _code_lab_architect_rules(default_language: str) -> str:
     lang = default_language if default_language in ("java", "sql", "python", "c") else "java"
     return (
@@ -1981,6 +2096,562 @@ def _next_unique_node_id(prefix: str, start_idx: int, used_ids: set[str]) -> str
     nid = f"{prefix}{idx}"
     used_ids.add(nid)
     return nid
+
+
+def _fallback_batch_nodes_from_chunks(
+    *,
+    batch_index: int,
+    course_title: str,
+    world_metaphor: str,
+    chunks: list[ExtractedChunk],
+    used_ids: set[str],
+    explanation_style: str = "narrative",
+    question_style: str = "direct",
+    engine_type: str = "concept_tree",
+    default_language: str = "text",
+) -> list[dict[str, Any]]:
+    """Construye 3..4 nodos theory + 1 nodo practice para un bloque individual si la llamada IA falla."""
+    segments = _group_chunks_avoiding_generic_titles(chunks)
+    if not segments:
+        segments = [(f"Bloque {batch_index} · {course_title}", f"Conceptos del bloque {batch_index} de {course_title}.")]
+
+    while len(segments) < 4:
+        idx = len(segments) + 1
+        base_title, base_text = segments[(idx - 1) % max(1, len(segments))]
+        segments.append((f"{base_title} · Parte {idx}", base_text))
+
+    theory_segments = segments[:4] if len(segments) >= 5 else segments[:3]
+    practice_seg = segments[len(theory_segments)] if len(segments) > len(theory_segments) else segments[-1]
+
+    nodes: list[dict[str, Any]] = []
+    theory_ids: list[str] = []
+
+    for t_idx, (sec_title, text_snippet) in enumerate(theory_segments, start=1):
+        nid = _next_unique_node_id(f"B{batch_index}_T", t_idx, used_ids)
+        theory_ids.append(nid)
+        # Formar 1..2 columnas paralelas: t_idx=1 y t_idx=3 salen desde el nucleo (parent_ids=[])
+        if t_idx in (1, 3):
+            parents: list[str] = []
+        else:
+            parents = [theory_ids[-2]]
+
+        raw_sec = re.sub(r"^(Seccion|Pagina|Slide)\s+\d+[:\s]*", "", sec_title).strip()
+        clean_title = _sanitize_title(raw_sec, f"Bloque {batch_index} · Concepto {t_idx}")
+        title = clean_title[:70]
+        block = f"Bloque {batch_index} · Fundamentos"
+
+        key_phrases = [
+            s.strip().rstrip(".")
+            for s in re.split(r"[.;]\s+|\n+", text_snippet)
+            if len(s.strip()) >= 20 and _is_valid_title(s)
+        ][:3]
+        while len(key_phrases) < 2:
+            key_phrases.append(f"Explica el rol de {title} dentro de {course_title}")
+
+        story_script = _build_fallback_story(
+            explanation_style=explanation_style,
+            title=title,
+            course_title=course_title,
+            world_metaphor=world_metaphor,
+            text_snippet=text_snippet,
+            key_phrases=key_phrases,
+            engine_type=engine_type,
+            default_language=default_language,
+            branch="theory",
+        )
+        q_text = _build_fallback_question(
+            question_style=question_style,
+            title=title,
+            course_title=course_title,
+            world_metaphor=world_metaphor,
+        )
+
+        if engine_type == "language_studio":
+            eval_prompts = _build_fallback_language_studio_prompts(
+                branch="theory",
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=t_idx,
+            )
+        elif engine_type == "code_lab":
+            eval_prompts = _build_fallback_code_lab_prompts(
+                branch="theory",
+                title=title,
+                course_title=course_title,
+                world_metaphor=world_metaphor,
+                question_style=question_style,
+                key_phrases=key_phrases,
+                default_language=default_language,
+                node_index=t_idx,
+            )
+        else:
+            eval_prompts = [
+                {
+                    "id": "q1",
+                    "question": q_text,
+                    "rubric_points": [p[:160] for p in key_phrases[:3]],
+                    "challenge_type": "concept",
+                    "language": "text",
+                    "starter_code": None,
+                },
+                {
+                    "id": "q2",
+                    "question": f"¿Que fallo o consecuencia ocurre en {course_title} si se aplica mal {title}?",
+                    "rubric_points": [
+                        f"Identifica errores comunes y consecuencias practicas en {title}",
+                        key_phrases[0][:160],
+                    ],
+                    "challenge_type": "concept",
+                    "language": "text",
+                    "starter_code": None,
+                },
+            ]
+
+        nodes.append(
+            {
+                "id": nid,
+                "parent_ids": parents,
+                "branch": "theory",
+                "block": block,
+                "title": title,
+                "summary": f"Comprension aplicada de {title} en el bloque {batch_index} de {course_title}.",
+                "story_script": story_script,
+                "eval_prompts": eval_prompts,
+                "storyboard_ref": None,
+            }
+        )
+
+    # 1 nodo practice integrador del bloque con 6 ejercicios
+    p_sec_title, p_snippet = practice_seg
+    raw_p_sec = re.sub(r"^(Seccion|Pagina|Slide)\s+\d+[:\s]*", "", p_sec_title).strip()
+    clean_p_title = _sanitize_title(raw_p_sec, f"Integracion Bloque {batch_index}")
+    p_title = (
+        f"Taller Oral Bloque {batch_index} · Integracion"
+        if engine_type == "language_studio"
+        else f"Taller Practico Bloque {batch_index}: {clean_p_title[:46]}"
+    )
+    p_id = _next_unique_node_id(f"B{batch_index}_P", 1, used_ids)
+    p_key_phrases = [
+        s.strip().rstrip(".")
+        for s in re.split(r"[.;]\s+|\n+", p_snippet)
+        if len(s.strip()) >= 20 and _is_valid_title(s)
+    ][:3]
+    while len(p_key_phrases) < 2:
+        p_key_phrases.append(f"Integra los conceptos del bloque {batch_index} en {course_title}")
+
+    p_story = _build_fallback_story(
+        explanation_style=explanation_style,
+        title=p_title,
+        course_title=course_title,
+        world_metaphor=world_metaphor,
+        text_snippet=p_snippet,
+        key_phrases=p_key_phrases,
+        engine_type=engine_type,
+        default_language=default_language,
+        branch="practice",
+    )
+    if engine_type == "language_studio":
+        p_prompts = _build_fallback_language_studio_prompts(
+            branch="practice",
+            title=p_title,
+            course_title=course_title,
+            key_phrases=p_key_phrases,
+            node_index=batch_index,
+        )
+    elif engine_type == "code_lab":
+        p_prompts = _build_fallback_code_lab_prompts(
+            branch="practice",
+            title=p_title,
+            course_title=course_title,
+            world_metaphor=world_metaphor,
+            question_style=question_style,
+            key_phrases=p_key_phrases,
+            default_language=default_language,
+            node_index=batch_index,
+        )
+    else:
+        p_prompts = _build_fallback_concept_practice_prompts(
+            title=p_title,
+            course_title=course_title,
+            world_metaphor=world_metaphor,
+            question_style=question_style,
+            key_phrases=p_key_phrases,
+        )
+
+    nodes.append(
+        {
+            "id": p_id,
+            "parent_ids": list(theory_ids[:3]),
+            "branch": "practice",
+            "block": f"Bloque {batch_index} · Practica Integradora",
+            "title": p_title,
+            "summary": f"Taller integrador del bloque {batch_index} en {course_title}.",
+            "story_script": p_story,
+            "eval_prompts": p_prompts,
+            "storyboard_ref": None,
+        }
+    )
+    return nodes
+
+
+def _generate_multipass_nodes_with_ai(
+    *,
+    course_code: str,
+    course_title: str,
+    world_metaphor: str,
+    batches: list[list[ExtractedChunk]],
+    preferred_provider: str = "auto",
+    explanation_style: str = "narrative",
+    question_style: str = "direct",
+    engine_type: str = "concept_tree",
+    default_language: str = "text",
+) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    """Ingesta Multi-Pasada (Map-Reduce por bloques): sintetiza 2..6 lotes y ensambla un DAG de hasta 28 nodos."""
+    total_batches = len(batches)
+    exp_rule = explanation_style_instruction(explanation_style, world_metaphor)
+    q_rule = question_style_instruction(question_style, world_metaphor)
+    if engine_type == "language_studio":
+        engine_extra = _language_studio_architect_rules()
+        lang_hint = "en"
+    elif engine_type == "code_lab":
+        engine_extra = _code_lab_architect_rules(default_language)
+        lang_hint = default_language
+    else:
+        engine_extra = ""
+        lang_hint = "text"
+
+    prompt_examples_json = (
+        '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
+        '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}}\n'
+        if engine_type == "language_studio"
+        else (
+            f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
+            f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}}\n'
+        )
+    )
+
+    all_nodes: list[dict[str, Any]] = []
+    global_used_ids: set[str] = set()
+    block_root_ids: set[str] = set()
+    prior_index: list[dict[str, str]] = []
+    ai_providers_used: list[str] = []
+
+    total_chunks_acc = 0
+    sampled_chunks_acc = 0
+    total_chars_acc = 0
+    sampled_chars_acc = 0
+
+    for b_idx, batch_chunks in enumerate(batches, start=1):
+        batch_digest, batch_stats = _sample_chunks_with_stats(
+            batch_chunks,
+            max_chunks=65,
+            max_chars=36000,
+        )
+        total_chunks_acc += int(batch_stats["total_chunks"])
+        sampled_chunks_acc += int(batch_stats["sampled_chunks"])
+        total_chars_acc += int(batch_stats["total_chars"])
+        sampled_chars_acc += int(batch_stats["sampled_chars"])
+
+        batch_files = sorted({c.source_file for c in batch_chunks}, key=_natural_sort_key)
+
+        system_prompt = (
+            f"Eres el Arquitecto Pedagogico de Brotal en MODO MULTI-PASADA (Bloque {b_idx} de {total_batches}).\n"
+            f"Convierte los apuntes de ESTE BLOQUE en un sub-arbol JSON profundo de 4 a 6 nodos:\n"
+            f"- COPA (`branch: \"theory\"`, Lecciones): genera ENTRE 3 Y 5 NODOS `theory` formando 1 a 2 columnas "
+            f"paralelas propias de este bloque. El primer nodo `theory` del bloque DEBE llevar `parent_ids: []` "
+            f"para salir directo desde el nucleo central del ramo y mantener el arbol ancho (NUNCA una torre vertical "
+            f"de 1 sola columna). Usa IDs prefijados unicos: `B{b_idx}_T1`, `B{b_idx}_T2`, etc.\n"
+            f"- RAIZ (`branch: \"practice\"`, Taller integrador): genera 1 NODO `practice` (`B{b_idx}_P1`) conectado "
+            f"en `parent_ids` a los nodos `theory` de ESTE bloque.\n"
+            "REGLAS OBLIGATORIAS:\n"
+            f"1. SEPARACION ESTRICTA `theory` vs `practice`:\n"
+            f"   - En `theory`: `story_script` completo siguiendo esta preferencia: {exp_rule} "
+            "Marca 3 a 6 conceptos clave con `**negrita**` e incluye 2 a 3 `eval_prompts` estrictamente sobre ese tema.\n"
+            "   - En `practice`: PROHIBIDO escribir clase teorica larga en `story_script`; guarda UNICAMENTE un briefing "
+            "corto y accionable de 2 a 4 lineas y genera **6 a 8 `eval_prompts` variados e integradores**.\n"
+            "2. CONTRATO ESTRICTO EXPLICACION <-> PREGUNTAS: todo lo evaluado en `eval_prompts` de un nodo `theory` "
+            "debe estar explicado en su `story_script`.\n"
+            "3. NO dupliques temas ya cubiertos en bloques previos (revisa el indice de bloques anteriores).\n"
+            "4. Ningun titulo puede ser una linea separadora ni repetir subtitulos genericos crudos.\n"
+            f"5. Estilo de preguntas: {q_rule} Cada pregunta lleva 2 a 3 `rubric_points` verificables.\n"
+            f"{engine_extra}"
+            "Responde UNICAMENTE JSON valido con la clave `nodes`:\n"
+            "{\n"
+            '  "nodes": [\n'
+            "    {\n"
+            f'      "id": "B{b_idx}_T1",\n'
+            '      "parent_ids": [],\n'
+            '      "branch": "theory",\n'
+            f'      "block": "Bloque {b_idx} · ...",\n'
+            '      "title": "...",\n'
+            '      "summary": "...",\n'
+            '      "story_script": "Parrafo 1...\\n\\nParrafo 2...",\n'
+            '      "eval_prompts": [\n'
+            f"{prompt_examples_json}"
+            "      ]\n"
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+
+        prior_section = (
+            f"Indice compacto de bloques previos (NO repitas estos temas):\n{json.dumps(prior_index, ensure_ascii=False)}\n\n"
+            if prior_index
+            else ""
+        )
+        user_prompt = (
+            f"Codigo: {course_code}\n"
+            f"Ramo: {course_title}\n"
+            f"Bloque actual: {b_idx} de {total_batches}\n"
+            f"Motor de estudio: {engine_type} (lenguaje: {lang_hint})\n"
+            f"Estilo de explicacion: {explanation_style}\n"
+            f"Estilo de preguntas: {question_style}\n"
+            f"Metafora del mundo: {world_metaphor}\n"
+            f"Archivos en este bloque ({len(batch_files)}): {', '.join(batch_files)}\n\n"
+            f"{prior_section}"
+            f"Apuntes del bloque {b_idx}:\n{batch_digest}"
+        )
+
+        try:
+            comp = ai_router.complete_chat(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                preferred_provider=preferred_provider,
+                json_mode=True,
+                temperature=0.35,
+                max_tokens=6144,
+                timeout=90.0,
+                allow_small_fallback=False,
+            )
+            parsed = extract_json_object(comp.text)
+            raw_nodes = parsed.get("nodes")
+            if not isinstance(raw_nodes, list) or len(raw_nodes) < 2:
+                raise ValueError(f"El LLM devolvio menos de 2 nodos para el bloque {b_idx}")
+
+            capped_raw = raw_nodes[:6]
+            raw_to_assigned: dict[str, str] = {}
+            assigned_ids: list[str] = []
+
+            for n_idx, n in enumerate(capped_raw, start=1):
+                branch_hint = "practice" if str(n.get("branch")).lower() == "practice" else "theory"
+                raw_id = str(n.get("id") or "").strip()
+                prefix = f"B{b_idx}_"
+                candidate = raw_id if raw_id.startswith(prefix) else (f"{prefix}{raw_id}" if raw_id else "")
+                if not candidate or candidate in global_used_ids:
+                    tag = "P" if branch_hint == "practice" else "T"
+                    nid = _next_unique_node_id(f"B{b_idx}_{tag}", n_idx, global_used_ids)
+                else:
+                    nid = candidate
+                    global_used_ids.add(nid)
+                assigned_ids.append(nid)
+                if raw_id:
+                    raw_to_assigned[raw_id] = nid
+                raw_to_assigned[nid] = nid
+
+            batch_valid_ids = set(assigned_ids)
+            batch_nodes: list[dict[str, Any]] = []
+            batch_theory_ids: list[str] = []
+            first_theory_seen = False
+
+            for n_idx, (n, nid) in enumerate(zip(capped_raw, assigned_ids, strict=True)):
+                branch = "practice" if str(n.get("branch")).lower() == "practice" else "theory"
+                if n_idx == 0:
+                    branch = "theory"
+
+                mapped_parents: list[str] = []
+                for p in n.get("parent_ids") or []:
+                    p_str = str(p).strip()
+                    resolved = raw_to_assigned.get(p_str, p_str)
+                    if resolved in batch_valid_ids and resolved != nid and resolved not in mapped_parents:
+                        mapped_parents.append(resolved)
+
+                if branch == "theory":
+                    if not first_theory_seen:
+                        mapped_parents = []
+                        first_theory_seen = True
+                        block_root_ids.add(nid)
+                    batch_theory_ids.append(nid)
+                else:
+                    if not mapped_parents and batch_theory_ids:
+                        mapped_parents = list(batch_theory_ids[:3])
+
+                safe_title = _sanitize_title(
+                    str(n.get("title") or ""),
+                    f"Bloque {b_idx} · Nodo {n_idx + 1}",
+                )
+                safe_block = _sanitize_title(
+                    str(n.get("block") or ""),
+                    f"Bloque {b_idx} · Practica" if branch == "practice" else f"Bloque {b_idx} · Fundamentos",
+                )
+
+                raw_prompts = n.get("eval_prompts") or []
+                prompt_cap = 10 if branch == "practice" else 5
+                clean_prompts = [
+                    _normalize_prompt_item(
+                        p,
+                        p_idx=p_idx,
+                        node_title=safe_title,
+                        nid=nid,
+                        engine_type=engine_type,
+                        default_language=default_language,
+                    )
+                    for p_idx, p in enumerate(raw_prompts[:prompt_cap], start=1)
+                    if isinstance(p, dict)
+                ]
+
+                if engine_type == "language_studio":
+                    has_lang_challenge = any(
+                        cp.get("challenge_type") in LANGUAGE_CHALLENGE_TYPES
+                        for cp in clean_prompts
+                    )
+                    if not has_lang_challenge:
+                        clean_prompts = _build_fallback_language_studio_prompts(
+                            branch=branch,
+                            title=safe_title,
+                            course_title=course_title,
+                            key_phrases=[
+                                f"Aplica con precision las reglas gramaticales y vocabulario de {safe_title}",
+                                "Respeta estructuras afirmativa, negativa e interrogativa en ingles",
+                            ],
+                            node_index=n_idx + 1,
+                        )
+                elif engine_type == "code_lab":
+                    has_code_challenge = any(
+                        cp.get("challenge_type") in ("trace", "debug", "implement")
+                        for cp in clean_prompts
+                    )
+                    if not has_code_challenge:
+                        fallback_code_prompts = _build_fallback_code_lab_prompts(
+                            branch=branch,
+                            title=safe_title,
+                            course_title=course_title,
+                            world_metaphor=world_metaphor,
+                            question_style=question_style,
+                            key_phrases=[
+                                f"Define y aplica correctamente {safe_title}",
+                                f"Maneja casos borde y sintaxis de {default_language.upper()}",
+                            ],
+                            default_language=default_language,
+                            node_index=n_idx + 1,
+                        )
+                        if clean_prompts and branch == "theory":
+                            clean_prompts = [clean_prompts[0], *fallback_code_prompts[1:]]
+                        else:
+                            clean_prompts = fallback_code_prompts
+
+                if not clean_prompts:
+                    if branch == "practice":
+                        clean_prompts = _build_fallback_concept_practice_prompts(
+                            title=safe_title,
+                            course_title=course_title,
+                            world_metaphor=world_metaphor,
+                            question_style=question_style,
+                            key_phrases=[
+                                f"Integra los conceptos principales de {safe_title}",
+                                f"Aplica los criterios tecnicos del bloque {b_idx} en {course_title}",
+                            ],
+                        )
+                    else:
+                        clean_prompts = [
+                            {
+                                "id": "q1",
+                                "question": f"¿Como explicarias {safe_title} y su aplicacion practica?",
+                                "rubric_points": [
+                                    f"Define la idea principal de {safe_title}",
+                                    "Conecta el concepto con un caso practico del ramo",
+                                ],
+                                "challenge_type": "concept",
+                                "language": lang_hint,
+                                "starter_code": None,
+                            }
+                        ]
+
+                batch_nodes.append(
+                    {
+                        "id": nid,
+                        "parent_ids": mapped_parents,
+                        "branch": branch,
+                        "block": safe_block,
+                        "title": safe_title,
+                        "summary": str(n.get("summary") or f"Conceptos clave del bloque {b_idx} en {course_title}"),
+                        "story_script": _strip_bullet_lists(str(n.get("story_script") or "")),
+                        "eval_prompts": clean_prompts,
+                        "storyboard_ref": None,
+                    }
+                )
+
+            all_nodes.extend(batch_nodes)
+            ai_providers_used.append(comp.provider)
+            for bn in batch_nodes:
+                prior_index.append(
+                    {"id": str(bn["id"]), "title": str(bn["title"]), "block": str(bn["block"])}
+                )
+
+        except (AiProviderError, ValueError, KeyError, json.JSONDecodeError):
+            fb_nodes = _fallback_batch_nodes_from_chunks(
+                batch_index=b_idx,
+                course_title=course_title,
+                world_metaphor=world_metaphor,
+                chunks=batch_chunks,
+                used_ids=global_used_ids,
+                explanation_style=explanation_style,
+                question_style=question_style,
+                engine_type=engine_type,
+                default_language=default_language,
+            )
+            if fb_nodes:
+                first_fb_theory = next((x for x in fb_nodes if x["branch"] == "theory"), None)
+                if first_fb_theory is not None:
+                    first_fb_theory["parent_ids"] = []
+                    block_root_ids.add(str(first_fb_theory["id"]))
+            all_nodes.extend(fb_nodes)
+            for bn in fb_nodes:
+                prior_index.append(
+                    {"id": str(bn["id"]), "title": str(bn["title"]), "block": str(bn["block"])}
+                )
+
+    # Fase Reduce / Ensamblado del DAG: cap global de 28 nodos, IDs 100% unicos y parent_ids validos
+    assembled = all_nodes[:28]
+    final_valid_ids = {str(n["id"]) for n in assembled}
+    first_theory_id = next((str(n["id"]) for n in assembled if n["branch"] == "theory"), None)
+
+    for node in assembled:
+        nid = str(node["id"])
+        if nid in block_root_ids:
+            node["parent_ids"] = []
+            continue
+        cleaned_parents: list[str] = []
+        for p in node.get("parent_ids") or []:
+            p_str = str(p)
+            if p_str in final_valid_ids and p_str != nid and p_str not in cleaned_parents:
+                cleaned_parents.append(p_str)
+        if node.get("branch") == "practice" and not cleaned_parents and first_theory_id and first_theory_id != nid:
+            cleaned_parents = [first_theory_id]
+        node["parent_ids"] = cleaned_parents
+
+    coverage_pct = min(100, round(sampled_chars_acc * 100 / max(1, total_chars_acc)))
+    coverage_warning: str | None = None
+    if coverage_pct < 85:
+        coverage_warning = (
+            f"Todo el texto ({total_chunks_acc} secciones) quedó indexado en el buscador y Chat Tutor, "
+            f"pero el árbol se sintetizó desde una muestra del {coverage_pct}% del material "
+            f"en {total_batches} bloques. Para máxima profundidad por unidad, divide el material "
+            "extenso en tandas usando Agregar al árbol."
+        )
+
+    coverage_stats = {
+        "total_chunks": total_chunks_acc,
+        "sampled_chunks": sampled_chunks_acc,
+        "total_chars": total_chars_acc,
+        "sampled_chars": sampled_chars_acc,
+        "coverage_pct": coverage_pct,
+        "coverage_warning": coverage_warning,
+    }
+    provider_used = ai_providers_used[0] if ai_providers_used else "local_fallback"
+    return (assembled, provider_used, coverage_stats)
 
 
 def _fallback_append_nodes_from_chunks(
@@ -2383,13 +3054,15 @@ def ingest_local_files(
         ).fetchall()
 
     use_large_context = bool(ai_router.configured_providers().get("gemini")) and preferred_provider in ("auto", "gemini")
-    digest_text, coverage_stats = _sample_chunks_with_stats(
-        all_chunks,
-        max_chunks=80 if use_large_context else 48,
-        max_chars=60000 if use_large_context else 36000,
-    )
+    single_pass_chunks = 80 if use_large_context else 48
+    single_pass_chars = 60000 if use_large_context else 36000
 
     if mode == "append" and existing_row is not None and len(existing_node_rows) > 0:
+        digest_text, coverage_stats = _sample_chunks_with_stats(
+            all_chunks,
+            max_chunks=single_pass_chunks,
+            max_chars=single_pass_chars,
+        )
         real_course_id = str(existing_row["id"])
         if engine_type == "auto":
             if existing_row["engine_type"] == "language_studio":
@@ -2466,22 +3139,59 @@ def ingest_local_files(
             "sampled_chars": coverage_stats["sampled_chars"],
             "coverage_pct": coverage_stats["coverage_pct"],
             "coverage_warning": coverage_stats["coverage_warning"],
+            "multi_pass": False,
+            "batches_processed": 1,
         }
 
     metaphor = (world_metaphor or "").strip() or f"Laboratorio central de {clean_title}"
 
-    nodes, provider_used = _generate_nodes_with_ai(
-        course_code=clean_code,
-        course_title=clean_title,
-        world_metaphor=metaphor,
-        chunks=all_chunks,
-        preferred_provider=preferred_provider,
-        explanation_style=explanation_style,
-        question_style=question_style,
-        engine_type=effective_engine,
-        default_language=effective_lang,
-        digest_text=digest_text,
+    total_all_chars = sum(len(c.content) for c in all_chunks)
+    exceeds_single_pass = len(all_chunks) > single_pass_chunks or total_all_chars > single_pass_chars
+    batches = (
+        _group_chunks_into_batches(
+            all_chunks,
+            batch_max_chunks=55,
+            batch_max_chars=34000,
+            max_batches=6,
+        )
+        if exceeds_single_pass
+        else []
     )
+
+    if len(batches) >= 2:
+        nodes, provider_used, coverage_stats = _generate_multipass_nodes_with_ai(
+            course_code=clean_code,
+            course_title=clean_title,
+            world_metaphor=metaphor,
+            batches=batches,
+            preferred_provider=preferred_provider,
+            explanation_style=explanation_style,
+            question_style=question_style,
+            engine_type=effective_engine,
+            default_language=effective_lang,
+        )
+        multi_pass = True
+        batches_processed = len(batches)
+    else:
+        digest_text, coverage_stats = _sample_chunks_with_stats(
+            all_chunks,
+            max_chunks=single_pass_chunks,
+            max_chars=single_pass_chars,
+        )
+        nodes, provider_used = _generate_nodes_with_ai(
+            course_code=clean_code,
+            course_title=clean_title,
+            world_metaphor=metaphor,
+            chunks=all_chunks,
+            preferred_provider=preferred_provider,
+            explanation_style=explanation_style,
+            question_style=question_style,
+            engine_type=effective_engine,
+            default_language=effective_lang,
+            digest_text=digest_text,
+        )
+        multi_pass = False
+        batches_processed = 1
 
     year_now = datetime.now(UTC).year
     pack_obj = CoursePack(
@@ -2533,6 +3243,8 @@ def ingest_local_files(
         "sampled_chars": coverage_stats["sampled_chars"],
         "coverage_pct": coverage_stats["coverage_pct"],
         "coverage_warning": coverage_stats["coverage_warning"],
+        "multi_pass": multi_pass,
+        "batches_processed": batches_processed,
     }
 
 
