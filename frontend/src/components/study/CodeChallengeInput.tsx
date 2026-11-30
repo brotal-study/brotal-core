@@ -342,6 +342,7 @@ export function sanitizeCodePrompt(
   qClean = qClean.replace(/[:\n]\s*`?SELECT\s+[\s\S]+\s+FROM\s+[\s\S]+;?\s*`?\s*$/i, '.')
 
   qClean = qClean
+    .replace(/^\s*\d+[.)\-:]\s*/, '')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{2,}/g, '\n')
     .trim()
@@ -357,7 +358,19 @@ export function sanitizeCodePrompt(
   return { question: qClean, starterCode: formattedStarter }
 }
 
-function buildGuidedHint(challengeType: ChallengeType, rubricPoints: string[]): string {
+/** Detecta si el enunciado pide un numero concreto de oraciones (p. ej. "two sentences", "2 oraciones"). */
+function detectRequestedSentences(question: string): string | null {
+  const m = question.match(
+    /\b(one|two|three|four|five|six|\d+(?:\s*[-–]\s*\d+)?)\s+(?:complete\s+|full\s+|short\s+)?(?:sentences?|oraciones?)\b/i,
+  )
+  return m ? m[1].replace(/\s+/g, '') : null
+}
+
+function buildGuidedHint(
+  challengeType: ChallengeType,
+  rubricPoints: string[],
+  question = '',
+): string {
   const focus = rubricPoints[0] ? ` Enfoque evaluado: ${rubricPoints[0]}.` : ''
   if (challengeType === 'fill_blank') {
     return (
@@ -371,8 +384,11 @@ function buildGuidedHint(challengeType: ChallengeType, rubricPoints: string[]): 
       focus
     )
   }
+  const requested = detectRequestedSentences(question)
   return (
-    'Estructura sugerida (3–4 oraciones): 1) Respuesta directa en inglés, 2) Detalle o frecuencia, 3) Ejemplo concreto.' +
+    (requested
+      ? `Responde con la cantidad de oraciones que pide el enunciado (${requested}): respuesta directa en inglés y, si cabe, un detalle o ejemplo concreto.`
+      : 'Estructura sugerida: respuesta directa en inglés, luego un detalle o ejemplo concreto, en oraciones completas.') +
     focus
   )
 }
@@ -450,6 +466,7 @@ export default function CodeChallengeInput({
   const [loadingTts, setLoadingTts] = useState(false)
   const [playingTts, setPlayingTts] = useState(false)
   const [textRevealed, setTextRevealed] = useState(false)
+  const [showTranslation, setShowTranslation] = useState(false)
   const [dictating, setDictating] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const ttsProgress = useTimedProgress(loadingTts, TTS_MINI_STAGES, 3200)
@@ -877,6 +894,7 @@ export default function CodeChallengeInput({
           courseId={courseId}
           accent={activeAccent}
           onAccentChange={handleSelectAccent}
+          supportLevel={supportLevel}
         />
       </div>
     )
@@ -891,6 +909,10 @@ export default function CodeChallengeInput({
   if (isLanguageChallenge) {
     const isSpeaking = challengeType === 'speaking_prompt'
     const isTranslate = challengeType === 'translate'
+    const questionEs =
+      typeof prompt.interaction_data?.question_es === 'string'
+        ? prompt.interaction_data.question_es.trim()
+        : ''
     const hideQuestionInitially = isSpeaking && supportLevel === 'exam' && !textRevealed
 
     const badgeConfig = isSpeaking
@@ -912,7 +934,7 @@ export default function CodeChallengeInput({
           }
 
     const placeholderText = isSpeaking
-      ? 'Write (or dictate) your answer in 3-4 complete sentences in English...'
+      ? 'Write (or dictate) your answer in complete sentences in English...'
       : isTranslate
         ? 'Write your complete sentence(s) in natural English...'
         : 'Type the missing words or the complete sentence in English...'
@@ -1036,10 +1058,29 @@ export default function CodeChallengeInput({
           </span>
         )}
 
+        {isSpeaking && supportLevel !== 'exam' && questionEs && (
+          <div className="flex flex-col gap-1">
+            <button
+              type="button"
+              onClick={() => setShowTranslation((v) => !v)}
+              aria-pressed={showTranslation}
+              className="inline-flex w-fit items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Languages size={11} />
+              {showTranslation ? 'Ocultar traducción' : 'Traducir enunciado'}
+            </button>
+            {showTranslation && (
+              <span className="break-words rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                {questionEs}
+              </span>
+            )}
+          </div>
+        )}
+
         {supportLevel === 'guided' && (
           <div className="flex items-start gap-2 rounded border border-teal-200 bg-teal-50/60 px-2.5 py-1.5 text-xs text-teal-950 dark:border-teal-800/70 dark:bg-teal-950/30 dark:text-teal-200">
             <Lightbulb size={13} className="mt-0.5 shrink-0 text-teal-600 dark:text-teal-400" />
-            <span className="break-words">{buildGuidedHint(challengeType, prompt.rubric_points)}</span>
+            <span className="break-words">{buildGuidedHint(challengeType, prompt.rubric_points, cleanQuestion)}</span>
           </div>
         )}
 

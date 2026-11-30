@@ -64,7 +64,11 @@ export default function StudyStation({
 
   const isPractice = node.branch === 'practice'
   const isLanguageStudio = engineType === 'language_studio'
-  const [tab, setTab] = useState<Tab>(isPractice ? 'eval' : 'story')
+  const [tab, setTab] = useState<Tab>(() => {
+    if (!isPractice) return 'story'
+    if (isLanguageStudio && /oral|speaking|simulador speaking/i.test(node.title)) return 'chat'
+    return 'eval'
+  })
   const [inProgress, setInProgress] = useState(false)
   const [hasDraft, setHasDraft] = useState(false)
   const [pendingTab, setPendingTab] = useState<Tab | null>(null)

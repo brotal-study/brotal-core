@@ -410,11 +410,8 @@ def normalize_language_interaction_data(
             tokens = sentence.split()
             used_fallback = True
 
-        allow_no_error = (
-            bool(raw["allow_no_error"])
-            if isinstance(raw.get("allow_no_error"), bool)
-            else True
-        )
+        # v1.5.5: siempre se permite declarar "Sin error" (nunca se fuerza a encontrar un error).
+        allow_no_error = True
         raw_err_tok = raw.get("error_token")
         error_token = (
             str(raw_err_tok).strip() or None
@@ -456,11 +453,21 @@ def normalize_language_interaction_data(
                 if used_fallback
                 else "Escucha el audio en inglés y escribe exactamente lo que oyes."
             )
-        return {
+        out_di: dict[str, Any] = {
             "audio_text": audio_text,
             "accent": accent,
             "hint_es": hint_es,
         }
+        vocab_hints = sanitize_vocab_hints(raw.get("vocab_hints"))
+        if vocab_hints:
+            out_di["vocab_hints"] = vocab_hints
+        return out_di
+
+    if ct == "speaking_prompt":
+        question_es = str(raw.get("question_es") or "").strip()
+        if not question_es:
+            return None
+        return {"question_es": question_es}
 
     return raw if raw else None
 
@@ -495,6 +502,131 @@ def sanitize_dictation_question(question: str, audio_text: str) -> str:
             return DEFAULT_DICTATION_QUESTION
 
     return q
+
+
+def sanitize_vocab_hints(raw_hints: Any, *, max_items: int = 3) -> list[str]:
+    """Normaliza `vocab_hints` de dictation a una lista de 1-3 strings unicos (o lista vacia)."""
+    if not isinstance(raw_hints, list):
+        return []
+    out: list[str] = []
+    for h in raw_hints:
+        if not isinstance(h, str | int | float):
+            continue
+        hs = str(h).strip()
+        if hs and hs.lower() not in {o.lower() for o in out}:
+            out.append(hs)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+_LEADING_NUMBERING_RE = re.compile(r"^\s*\d+[\.\)\-:]\s*")
+
+
+def strip_question_numbering(question: str) -> str:
+    """Elimina prefijos numericos hardcodeados ("5. ", "2) ", "3- ", "1: ") al inicio de `question`."""
+    cleaned = _LEADING_NUMBERING_RE.sub("", question or "", count=1).strip()
+    return cleaned or (question or "").strip()
+
+
+def normalize_prompt_text(text: str) -> str:
+    """Clave de dedupe: minusculas, sin numeracion inicial, sin puntuacion y con espacios colapsados."""
+    t = _LEADING_NUMBERING_RE.sub("", (text or "").lower(), count=1)
+    t = re.sub(r"[^\w\s]", " ", t, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_TRANSLATE_FALLBACK_SOURCES_ES = (
+    "Estudio inglés todas las tardes en la biblioteca.",
+    "Mi compañero tiene dos libros nuevos y no hay ningún cuaderno en la mesa.",
+    "Ella no trabaja los sábados, pero estudia en casa.",
+    "¿Hay alguna silla libre en el salón?",
+)
+
+_EN_MARKER_WORDS = frozenset(
+    ["the", "a", "an", "i", "you", "he", "she", "we", "they", "it", "is", "are", "am", "was", "were", "do", "does", "don't", "doesn't", "did", "my", "your", "his", "her", "our", "their", "study", "studies", "like", "have", "has", "there", "this", "that", "and", "but", "with", "in", "on", "at", "to", "of", "for"]
+)
+_ES_MARKER_WORDS = frozenset(
+    ["el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "que", "en", "y", "o", "pero", "con", "por", "para", "mi", "tu", "su", "es", "son", "estoy", "está", "están", "hay", "yo", "ella", "nosotros", "estudio", "estudia", "estudiamos", "tengo", "tiene", "no", "todos", "todas", "cada", "también"]
+)
+
+
+def _is_english_without_spanish(text: str) -> bool:
+    if re.search(r"[áéíóúñ¿¡]", text.lower()):
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    if not words:
+        return False
+    es_hits = sum(1 for w in words if w in _ES_MARKER_WORDS and w not in _EN_MARKER_WORDS)
+    en_hits = sum(1 for w in words if w in _EN_MARKER_WORDS)
+    return es_hits == 0 and en_hits >= 2
+
+
+def sanitize_translate_question(question: str, *, idx: int = 0) -> str:
+    """Guardarrail: el enunciado `translate` debe tener la oracion fuente en ESPANOL.
+
+    Si la oracion entrecomillada esta en ingles (sin espanol), se degrada a una oracion fuente en
+    espanol segura con la instruccion "Traduce al inglés" para no mostrar "Translate: 'I study English...'".
+    """
+    q = (question or "").strip()
+    quoted = re.findall(r"['\"«“]([^'\"»”]{6,300})['\"»”]", q)
+    english_only = (
+        any(_is_english_without_spanish(seg) for seg in quoted)
+        if quoted
+        else bool(q) and _is_english_without_spanish(q)
+    )
+    if english_only:
+        src = _TRANSLATE_FALLBACK_SOURCES_ES[idx % len(_TRANSLATE_FALLBACK_SOURCES_ES)]
+        return f'Traduce al inglés: "{src}"'
+    return q
+
+
+def finalize_eval_prompts(prompts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Limpia numeracion en `question`, guarda `translate` y deduplica por id y por texto normalizado."""
+    out: list[dict[str, Any]] = []
+    seen_text: set[str] = set()
+    seen_ids: set[str] = set()
+    for i, p in enumerate(prompts):
+        if not isinstance(p, dict):
+            continue
+        item = dict(p)
+        item["question"] = strip_question_numbering(str(item.get("question") or ""))
+        if str(item.get("challenge_type") or "").lower() == "translate":
+            item["question"] = sanitize_translate_question(item["question"], idx=i)
+        key = normalize_prompt_text(item["question"])
+        if key and key in seen_text:
+            continue
+        seen_text.add(key)
+        qid = str(item.get("id") or f"q{i + 1}")
+        if qid in seen_ids:
+            n = i + 1
+            while f"q{n}" in seen_ids:
+                n += 1
+            qid = f"q{n}"
+        seen_ids.add(qid)
+        item["id"] = qid
+        out.append(item)
+    return out
+
+
+def dedupe_eval_prompts_by_id_readonly(prompts: list[Any]) -> list[Any]:
+    """Dedupe defensivo en lectura (filas legacy): ids colisionados se renombran sin escribir en DB."""
+    out: list[Any] = []
+    seen: set[str] = set()
+    for i, p in enumerate(prompts):
+        if not isinstance(p, dict):
+            out.append(p)
+            continue
+        qid = str(p.get("id") or f"q{i + 1}")
+        if qid in seen:
+            n = i + 1
+            while f"q{n}_dup" in seen:
+                n += 1
+            qid = f"q{n}_dup"
+            p = {**p, "id": qid}
+        seen.add(qid)
+        out.append(p)
+    return out
 
 
 class AiProviderError(RuntimeError):
@@ -2669,7 +2801,11 @@ def regenerate_questions_with_ai(
             "     * `word_order`: `{\"tiles\": [>=4 bloques de la oracion valida], \"distractors\": [1-2 distractores L1-ES como do/does, is/are, much/many], \"hint_es\": \"...\"}`\n"
             "     * `categorize`: `{\"categories\": [>=2 categorias], \"items\": [>=4 bloques], \"expected_map\": {\"item\": \"categoria\"}}`\n"
             "     * `find_error`: `{\"sentence\": \"oracion en ingles\", \"tokens\": [>=4 tokens], \"allow_no_error\": true, \"error_token\": \"...\"|null, \"correction\": \"...\"|null}`\n"
-            "     * `dictation`: `{\"audio_text\": \"frase en ingles no vacia\", \"accent\": \"us\"|\"gb\"|\"au\", \"hint_es\": \"...\"}`\n"
+            "     * `dictation`: `{\"audio_text\": \"frase en ingles no vacia\", \"accent\": \"us\"|\"gb\"|\"au\", \"hint_es\": \"...\", \"vocab_hints\": [1-3 palabras A1 de ortografia dificil, p.ej. roommate; NUNCA basicas como library/house] (opcional)}`\n"
+            "     * `speaking_prompt`: el enunciado nombra 2-3 puntos concretos a responder; `interaction_data` opcional `{\"question_es\": \"traduccion natural al espanol del enunciado\"}`\n"
+            "   - `find_error`: MAXIMO 1 error atomico por oracion (NUNCA 2 simultaneos, p.ej. concordancia + cuantificador en 'There is any books'); evalua estrictamente la gramatica/vocabulario del nodo actual; `allow_no_error` siempre `true`.\n"
+            "   - `translate`: la oracion fuente va en ESPANOL (p.ej. Traduce al ingles: \"Estudio ingles todas las tardes.\"), NUNCA ya en ingles.\n"
+            "   - Prohibido numerar `question` (sin '1. ', '5. ') y prohibido repetir preguntas con el mismo texto.\n"
         )
     elif is_code_lab:
         code_lab_regen_rule = (
@@ -2936,7 +3072,7 @@ def regenerate_questions_with_ai(
                     "interaction_data": interaction_data,
                 }
             )
-        return (updated, comp.provider)
+        return (finalize_eval_prompts(updated), comp.provider)
     except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         if diff_lvl >= 2:
             templates = [
@@ -2983,6 +3119,7 @@ def regenerate_questions_with_ai(
         fallback_sources = fallback_sources[:desired_count]
 
         updated_fallback: list[dict[str, Any]] = []
+        seen_fb_texts: set[str] = set()
         for idx, orig in enumerate(fallback_sources):
             qid = str(orig.get("id") or f"q{idx+1}")
             pts = [str(p) for p in (orig.get("rubric_points") or [])]
@@ -3096,6 +3233,9 @@ def regenerate_questions_with_ai(
                 if ct in ("debug", "implement", "trace")
                 else None
             )
+            if normalize_prompt_text(new_q) in seen_fb_texts:
+                new_q = f"{new_q} (variante {idx + 1})"
+            seen_fb_texts.add(normalize_prompt_text(new_q))
             clean_q, clean_starter = sanitize_code_prompt(new_q, starter, lang)
             interaction_data = normalize_language_interaction_data(
                 ct,
@@ -3117,7 +3257,7 @@ def regenerate_questions_with_ai(
                     "interaction_data": interaction_data,
                 }
             )
-        return (updated_fallback, "local_fallback")
+        return (finalize_eval_prompts(updated_fallback), "local_fallback")
 
 
 _DAY_NAMES_ES = ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")

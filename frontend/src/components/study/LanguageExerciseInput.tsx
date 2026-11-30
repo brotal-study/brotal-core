@@ -27,6 +27,7 @@ export interface LanguageExerciseInputProps {
   courseId?: string
   accent?: TtsAccent
   onAccentChange?: (accent: TtsAccent) => void
+  supportLevel?: 'guided' | 'transition' | 'exam'
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -367,6 +368,24 @@ function WordOrderExercise({
             className="min-w-[140px] flex-1 bg-transparent text-sm text-slate-900 placeholder:text-xs placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
           />
         </div>
+        {isFreeTyping && (
+          <div
+            className="flex flex-wrap items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-900/60"
+            aria-label="Palabras desordenadas (solo lectura)"
+          >
+            <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Palabras:
+            </span>
+            {shuffledTiles.map((tile) => (
+              <span
+                key={`ro-${tile.tileIdx}`}
+                className="select-none rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300"
+              >
+                {tile.word}
+              </span>
+            ))}
+          </div>
+        )}
         {isFreeTyping && (
           <span className="text-[11px] text-slate-500 dark:text-slate-400">
             Escritura directa activa. Borra todo el texto si deseas volver a ver los bloques.
@@ -775,7 +794,7 @@ function FindErrorExercise({
     if (sentence) return sentence.split(/\s+/).filter(Boolean)
     return []
   }, [rawTokens, sentence])
-  const allowNoError = data.allow_no_error !== false
+  const allowNoError = true
 
   const [mode, setMode] = useState<'none' | 'no_error' | 'token'>('none')
   const [selectedTokenIdx, setSelectedTokenIdx] = useState<number | null>(null)
@@ -955,6 +974,7 @@ function DictationExercise({
   onChange,
   courseId = 'default',
   accent,
+  supportLevel,
 }: {
   prompt: EvalPrompt
   index: number
@@ -962,8 +982,10 @@ function DictationExercise({
   onChange: (nextValue: string) => void
   courseId?: string
   accent?: TtsAccent
+  supportLevel?: 'guided' | 'transition' | 'exam'
 }) {
   const data = asRecord(prompt.interaction_data)
+  const vocabHints = asStringArray(data.vocab_hints)
   const audioText = asString(data.audio_text)
   const hintEs = asString(data.hint_es)
   const dataAccent = asAccent(data.accent)
@@ -1118,6 +1140,21 @@ function DictationExercise({
         </div>
       )}
 
+      {supportLevel === 'guided' && vocabHints.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            Vocabulario clave:
+          </span>
+          {vocabHints.map((w) => (
+            <span
+              key={w}
+              className="rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[11px] text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200"
+            >
+              {w}
+            </span>
+          ))}
+        </div>
+      )}
       <textarea
         value={value ?? ''}
         onChange={(e) => onChange(e.target.value)}
@@ -1175,6 +1212,7 @@ export default function LanguageExerciseInput(props: LanguageExerciseInputProps)
         onChange={props.onChange}
         courseId={props.courseId}
         accent={props.accent}
+        supportLevel={props.supportLevel}
       />
     )
   }

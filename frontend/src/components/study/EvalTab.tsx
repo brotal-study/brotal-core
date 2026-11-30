@@ -31,10 +31,8 @@ import {
   Mic,
   PenLine,
   RefreshCw,
-  RotateCcw,
   SearchCheck,
   Send,
-  Shuffle,
   Sparkles,
   Square,
   Terminal,
@@ -411,6 +409,7 @@ export default function EvalTab({
   const [result, setResult] = useState<EvaluateResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const [regeneratingQuestions, setRegeneratingQuestions] = useState(false)
+  const [regenOrigin, setRegenOrigin] = useState<'top' | 'bottom'>('top')
   const evalProgress = useTimedProgress(busy, EVAL_STAGES, 9000)
   const regenProgress = useTimedProgress(regeneratingQuestions, REGEN_QUESTIONS_STAGES, 8000)
   const [supportLevel, setSupportLevel] = useState<SupportLevel>(() =>
@@ -482,7 +481,8 @@ export default function EvalTab({
     }
   }
 
-  const handleRegenerateQuestions = async () => {
+  const handleRegenerateQuestions = async (source: 'top' | 'bottom' = 'top') => {
+    setRegenOrigin(source)
     setRegeneratingQuestions(true)
     try {
       await onRegenerateQuestions()
@@ -512,14 +512,6 @@ export default function EvalTab({
     } finally {
       setBusy(false)
     }
-  }
-
-  const retry = () => {
-    setOrder(shuffled(node.id, node.eval_prompts))
-    setAnswers(buildInitialAnswers(node.eval_prompts))
-    setCovered(new Set())
-    setResult(null)
-    setPhase('answering')
   }
 
   const toggle = (k: string) =>
@@ -577,7 +569,7 @@ export default function EvalTab({
             <button
               type="button"
               disabled={busy || regeneratingQuestions}
-              onClick={handleRegenerateQuestions}
+              onClick={() => void handleRegenerateQuestions('top')}
               title="Genera nuevas preguntas evaluando la misma rúbrica"
               className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
@@ -608,7 +600,7 @@ export default function EvalTab({
             <button
               type="button"
               disabled={busy || regeneratingQuestions}
-              onClick={handleRegenerateQuestions}
+              onClick={() => void handleRegenerateQuestions('top')}
               title="Genera nuevas preguntas evaluando la misma rúbrica"
               className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
@@ -619,7 +611,7 @@ export default function EvalTab({
         </div>
       )}
 
-      {regeneratingQuestions && (
+      {regeneratingQuestions && regenOrigin === 'top' && (
         <ProgressBar
           pct={regenProgress.pct}
           label={regenProgress.label}
@@ -744,7 +736,7 @@ export default function EvalTab({
           </div>
           {order.map((q) => {
             const { question: rawCleanQ } = sanitizeCodePrompt(
-              q.question,
+              q.question.replace(/^\s*\d+[.)\-:]\s*/, ''),
               q.starter_code,
               q.language,
             )
@@ -846,8 +838,9 @@ export default function EvalTab({
           nextNode={nextNode}
           onSelectNextNode={onSelectNextNode}
           regeneratingQuestions={regeneratingQuestions}
-          onRetry={retry}
-          onRegenerateQuestions={handleRegenerateQuestions}
+          onRegenerateQuestions={() => handleRegenerateQuestions('bottom')}
+          regenOrigin={regenOrigin}
+          regenProgress={regenProgress}
           onBackToStory={onBackToStory}
           onAskTutor={onAskTutor}
         />
@@ -870,7 +863,8 @@ function Result({
   nextNode,
   onSelectNextNode,
   regeneratingQuestions,
-  onRetry,
+  regenOrigin,
+  regenProgress,
   onRegenerateQuestions,
   onBackToStory,
   onAskTutor,
@@ -888,7 +882,8 @@ function Result({
   nextNode?: PackNode | null
   onSelectNextNode?: (nodeId: string) => void
   regeneratingQuestions: boolean
-  onRetry: () => void
+  regenOrigin: 'top' | 'bottom'
+  regenProgress: { pct: number; label: string; elapsedSec: number }
   onRegenerateQuestions: () => Promise<void>
   onBackToStory: () => void
   onAskTutor: (ctx: { prompt: string; banner: string; autoSend?: boolean }) => void
@@ -1129,7 +1124,7 @@ function Result({
               const rev = reviewsById.get(q.id)
               const st = getQuestionStatus(q)
               const { question: rawCleanQuestion, starterCode: cleanStarter } = sanitizeCodePrompt(
-                q.question,
+                q.question.replace(/^\s*\d+[.)\-:]\s*/, ''),
                 q.starter_code,
                 q.language,
               )
@@ -1425,13 +1420,7 @@ function Result({
                         className="inline-flex w-fit items-center gap-1.5 rounded border border-slate-300 bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-200/80 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                       >
                         {isSolutionOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                        {isSolutionOpen
-                          ? isLanguageChallenge
-                            ? 'Ocultar respuesta modelo'
-                            : 'Ocultar solución de referencia'
-                          : isLanguageChallenge
-                            ? 'Ver respuesta modelo en inglés'
-                            : 'Ver solución de referencia'}
+                        Respuesta correcta
                       </button>
                       {isSolutionOpen && (
                         <div className="rounded-md border border-slate-300 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-900">
@@ -1513,20 +1502,16 @@ function Result({
         )}
         <button
           type="button"
-          onClick={onRetry}
-          className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
-        >
-          {result.passed ? <Shuffle size={16} /> : <RotateCcw size={16} />}
-          {result.passed ? 'Practicar en orden mezclado' : 'Reintentar en orden mezclado'}
-        </button>
-        <button
-          type="button"
           disabled={regeneratingQuestions}
-          onClick={onRegenerateQuestions}
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-3.5 py-2 text-sm font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+          onClick={() => void onRegenerateQuestions()}
+          className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
         >
-          <RefreshCw size={15} className={regeneratingQuestions ? 'animate-spin' : ''} />
-          Nuevas preguntas (IA)
+          <RefreshCw size={15} />
+          {regeneratingQuestions
+            ? 'Generando preguntas...'
+            : result.passed
+              ? 'Practicar con preguntas nuevas'
+              : 'Reintentar con preguntas nuevas'}
         </button>
         {!isPractice && (
           <button
@@ -1538,6 +1523,14 @@ function Result({
           </button>
         )}
       </div>
+
+      {regeneratingQuestions && regenOrigin === 'bottom' && (
+        <ProgressBar
+          pct={regenProgress.pct}
+          label={regenProgress.label}
+          elapsedSec={regenProgress.elapsedSec}
+        />
+      )}
 
       {isPractice && parentNodes.length > 0 && onSelectNode && (
         <div className="flex flex-col gap-2 rounded-md border border-indigo-200/80 bg-indigo-50/50 p-3 dark:border-indigo-800/70 dark:bg-indigo-950/25">

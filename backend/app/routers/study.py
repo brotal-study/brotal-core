@@ -11,6 +11,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.db.database import _connect, get_conn
 from app.schemas.pack import EvalPrompt, PackNode
@@ -42,6 +43,7 @@ from app.services.ai_router import (
     LANGUAGE_INTERACTIVE_CHALLENGE_TYPES,
     AiProviderError,
     build_prompt_reviews_and_routing,
+    dedupe_eval_prompts_by_id_readonly,
     evaluate_day_check_with_ai,
     evaluate_language_fallback_deterministic,
     evaluate_with_ai,
@@ -92,6 +94,17 @@ def _format_iso(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _read_eval_prompts(raw_json: str | None) -> list[dict[str, Any]]:
+    """Lee eval_prompts_json de SQLite deduplicando ids colisionados (filas legacy) sin escribir en DB."""
+    try:
+        parsed = json.loads(raw_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return dedupe_eval_prompts_by_id_readonly(parsed)
 
 
 def _extract_world_metaphor(course_row: sqlite3.Row) -> str | None:
@@ -151,7 +164,7 @@ def get_course_tree(
                 title=r["title"],
                 summary=r["summary"] or "",
                 story_script=r["story_script"] or "",
-                eval_prompts=json.loads(r["eval_prompts_json"] or "[]"),
+                eval_prompts=_read_eval_prompts(r["eval_prompts_json"]),
                 storyboard_ref=storyboard_ref,
             )
         )
@@ -202,7 +215,7 @@ def post_evaluate_node(
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
 
-    eval_prompts: list[dict[str, Any]] = json.loads(node_row["eval_prompts_json"] or "[]")
+    eval_prompts: list[dict[str, Any]] = _read_eval_prompts(node_row["eval_prompts_json"])
     ordered_answers, answers_by_prompt = normalize_answers(req.answers, eval_prompts)
 
     conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
@@ -479,7 +492,7 @@ def post_regenerate_story(
         else "narrative"
     )
 
-    eval_prompts: list[dict[str, Any]] = json.loads(node_row["eval_prompts_json"] or "[]")
+    eval_prompts: list[dict[str, Any]] = _read_eval_prompts(node_row["eval_prompts_json"])
     world_metaphor = _extract_world_metaphor(course_row)
 
     old_story = node_row["story_script"] or ""
@@ -540,7 +553,7 @@ def post_regenerate_questions(
         else "direct"
     )
 
-    eval_prompts: list[dict[str, Any]] = json.loads(node_row["eval_prompts_json"] or "[]")
+    eval_prompts: list[dict[str, Any]] = _read_eval_prompts(node_row["eval_prompts_json"])
     world_metaphor = _extract_world_metaphor(course_row)
     prog_row = conn.execute(
         "SELECT mastery_level FROM node_progress WHERE course_id = ? AND node_id = ?;",
@@ -1496,7 +1509,7 @@ def post_exam_route_day_check(
             "title": str(r["title"]),
             "summary": str(r["summary"] or ""),
             "story_script": str(r["story_script"] or ""),
-            "eval_prompts": json.loads(r["eval_prompts_json"] or "[]"),
+            "eval_prompts": _read_eval_prompts(r["eval_prompts_json"]),
         }
         for r in selected_rows
     ]
@@ -1582,3 +1595,125 @@ def post_language_practice_chat(
         mode=req.mode,
     )
     return LanguageChatResponse.model_validate(result)
+
+
+
+class OralExamRegisterRequest(BaseModel):
+    score_10: float = Field(..., ge=1.0, le=10.0)
+    cooldown_mode: str | None = None
+
+
+class OralExamRegisterResponse(BaseModel):
+    score: float
+    passed: bool
+    counted_mastery: bool
+    progress: NodeProgress
+    demoted: bool = False
+    demotion_warning: bool = False
+
+
+@router.post(
+    "/study/{course_id}/{node_id}/oral-exam/register",
+    response_model=OralExamRegisterResponse,
+)
+def post_register_oral_exam(
+    course_id: str,
+    node_id: str,
+    req: OralExamRegisterRequest,
+    conn: DbConn,
+) -> OralExamRegisterResponse:
+    """Registra el resultado de la simulacion oral exam_3parts como intento valido del nodo (>= 7.0 cuenta)."""
+    course_row, _node_row = _load_course_and_node(conn, course_id, node_id)
+    real_course_id = course_row["id"]
+
+    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
+    prof_row = conn.execute("SELECT cooldown_mode FROM user_profile WHERE id = 1;").fetchone()
+    cooldown_mode = req.cooldown_mode or (prof_row["cooldown_mode"] if prof_row else "semester")
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO node_progress (
+            course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
+        )
+        VALUES (?, ?, 0, NULL, 0, 0, 0);
+        """,
+        (real_course_id, node_id),
+    )
+    prog_row = conn.execute(
+        "SELECT * FROM node_progress WHERE course_id = ? AND node_id = ?;",
+        (real_course_id, node_id),
+    ).fetchone()
+    assert prog_row is not None
+    prog_keys = set(prog_row.keys())
+    current_fails = int(prog_row["consecutive_fails"]) if "consecutive_fails" in prog_keys else 0
+
+    now = datetime.now(UTC)
+    result = apply_evaluation(
+        mastery_level=int(prog_row["mastery_level"]),
+        training_reps=int(prog_row["training_reps"]),
+        best_score=float(prog_row["best_score"]),
+        next_review_at=_parse_iso(prog_row["next_review_at"]),
+        score=float(req.score_10),
+        cooldown_mode=cooldown_mode,
+        now=now,
+        consecutive_fails=current_fails,
+    )
+    now_iso = _format_iso(now)
+    next_review_iso = _format_iso(result.next_review_at)
+
+    conn.execute(
+        """
+        UPDATE node_progress
+        SET mastery_level = ?, next_review_at = ?, training_reps = ?, best_score = ?,
+            last_score = ?, last_practiced_at = ?, consecutive_fails = ?
+        WHERE course_id = ? AND node_id = ?;
+        """,
+        (
+            result.mastery_level,
+            next_review_iso,
+            result.training_reps,
+            result.best_score,
+            result.score,
+            now_iso,
+            result.consecutive_fails,
+            real_course_id,
+            node_id,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO evaluation_attempts (
+            course_id, node_id, answers_json, score, passed, counted_mastery, feedback_json, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """,
+        (
+            real_course_id,
+            node_id,
+            json.dumps(["[oral_exam_3parts]"], ensure_ascii=False),
+            result.score,
+            1 if result.passed else 0,
+            1 if result.counted_mastery else 0,
+            json.dumps([{"source": "oral_exam_3parts", "score_10": req.score_10}], ensure_ascii=False),
+            now_iso,
+        ),
+    )
+    conn.commit()
+
+    return OralExamRegisterResponse(
+        score=result.score,
+        passed=result.passed,
+        counted_mastery=result.counted_mastery,
+        progress=NodeProgress(
+            node_id=node_id,
+            mastery_level=result.mastery_level,
+            next_review_at=next_review_iso,
+            training_reps=result.training_reps,
+            best_score=result.best_score,
+            last_score=result.score,
+            last_practiced_at=now_iso,
+            consecutive_fails=result.consecutive_fails,
+        ),
+        demoted=result.demoted,
+        demotion_warning=result.demotion_warning,
+    )

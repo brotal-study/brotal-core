@@ -37,10 +37,13 @@ import {
   type LanguageChatSessionSummary,
   type LanguageChatTurn,
   type LanguageSpeakerRole,
+  type NodeProgress,
   type PackNode,
   type TtsAccent,
   type TtsVoiceRole,
 } from '../../api/study'
+import { api } from '../../api/client'
+import { useStudyStore } from '../../store/useStudyStore'
 import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
@@ -48,6 +51,27 @@ interface Props {
   node: PackNode
   active: boolean
   defaultMode?: LanguageChatMode
+}
+
+/** POST /api/v1/study/{course_id}/{node_id}/oral-exam/register */
+interface OralExamRegisterResponse {
+  score: number
+  passed: boolean
+  counted_mastery: boolean
+  progress: NodeProgress
+  demoted?: boolean
+  demotion_warning?: boolean
+}
+
+function registerOralExamScore(
+  courseId: string,
+  nodeId: string,
+  score10: number,
+): Promise<OralExamRegisterResponse> {
+  return api<OralExamRegisterResponse>(
+    `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/oral-exam/register`,
+    { method: 'POST', body: JSON.stringify({ score_10: score10 }) },
+  )
 }
 
 interface PracticeMessage {
@@ -180,6 +204,9 @@ export default function LanguageChatTab({
   const [sentenceStarter, setSentenceStarter] = useState<string | null>(null)
   const [sessionSummary, setSessionSummary] = useState<LanguageChatSessionSummary | null>(null)
   const [provider, setProvider] = useState<string | null>(null)
+  const [registerState, setRegisterState] = useState<'idle' | 'saving' | 'done'>('idle')
+  const [registerMsg, setRegisterMsg] = useState<string | null>(null)
+  const [registerError, setRegisterError] = useState<string | null>(null)
 
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -408,6 +435,9 @@ export default function LanguageChatTab({
       setLexicalChips([])
       setSentenceStarter(null)
       setSessionSummary(null)
+      setRegisterState('idle')
+      setRegisterMsg(null)
+      setRegisterError(null)
       setTranslatedIds({})
       setRevealedIds({})
       setHelpOpen(false)
@@ -925,6 +955,31 @@ export default function LanguageChatTab({
   }
 
   const isExamMode = mode === 'exam_3parts'
+
+  const handleRegisterScore = async (score10: number) => {
+    setRegisterState('saving')
+    setRegisterError(null)
+    try {
+      const res = await registerOralExamScore(courseId || 'default', node.id, score10)
+      const st = useStudyStore.getState()
+      if (st.tree) {
+        useStudyStore.setState({
+          tree: { ...st.tree, progress: { ...st.tree.progress, [node.id]: res.progress } },
+        })
+      }
+      if (res.demoted) {
+        setRegisterMsg('El nivel de dominio bajó 1 escalón tras 2 fallos seguidos.')
+      } else if (res.demotion_warning) {
+        setRegisterMsg('Aviso: un fallo más en este nodo bajará 1 nivel de dominio.')
+      } else {
+        setRegisterMsg(null)
+      }
+      setRegisterState('done')
+    } catch (e) {
+      setRegisterError(e instanceof Error ? e.message : 'No se pudo registrar el puntaje.')
+      setRegisterState('idle')
+    }
+  }
   const currentPart = partIndex ?? 1
   const completedSet = new Set(missionsCompleted)
   const completedCount = missions.filter((_, idx) => completedSet.has(idx)).length
@@ -1571,6 +1626,35 @@ export default function LanguageChatTab({
               )}
             </div>
           </div>
+
+          {isExamMode && summaryScore !== null && (
+            <div className="flex flex-wrap items-center gap-2">
+              {registerState === 'done' ? (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200">
+                  <CheckCircle2 size={14} />
+                  Puntaje registrado en progreso
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={registerState === 'saving'}
+                  onClick={() => void handleRegisterScore(summaryScore)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                >
+                  <Award size={14} />
+                  {registerState === 'saving'
+                    ? 'Registrando...'
+                    : 'Registrar puntaje en progreso (0/3 → 3/3)'}
+                </button>
+              )}
+              {registerMsg && (
+                <span className="text-xs text-amber-800 dark:text-amber-300">{registerMsg}</span>
+              )}
+              {registerError && (
+                <span className="text-xs text-rose-700 dark:text-rose-300">{registerError}</span>
+              )}
+            </div>
+          )}
 
           {sessionSummary.items.length === 0 ? (
             <p className="text-xs text-slate-700 dark:text-slate-300">
