@@ -31,6 +31,7 @@ from app.services.ai_router import (
     _fallback_story_code_block,
     explanation_style_instruction,
     extract_json_object,
+    finalize_eval_prompts,
     normalize_language_interaction_data,
     question_style_instruction,
     sanitize_code_prompt,
@@ -1848,10 +1849,17 @@ def _language_studio_architect_rules() -> str:
         "\"error_token\": \"token\"|null, \"correction\": \"forma natural\"|null}`.\n"
         "  4. `\"challenge_type\": \"dictation\"` (comprension auditiva y transcripcion con edge-tts): DEBE incluir "
         "`\"interaction_data\": {\"audio_text\": \"frase en ingles no vacia\", \"accent\": \"us\"|\"gb\"|\"au\", "
-        "\"hint_es\": \"breve instruccion en espanol\"}`. PROHIBIDO escribir `audio_text` ni la frase en ingles "
+        "\"hint_es\": \"breve instruccion en espanol\", \"vocab_hints\": [1-3 palabras A1 poco comunes o de ortografia dificil, "
+        "p.ej. roommate; NUNCA basicas como library/house] (opcional)}`. PROHIBIDO escribir `audio_text` ni la frase en ingles "
         "dentro de `question` (solo indica escuchar y transcribir en ingles).\n"
         "  5. `\"fill_blank\"`, `\"translate\"` y `\"speaking_prompt\"` (`\"interaction_data\": null`): completar huecos con `___`, "
         "traducir 1-2 oraciones naturales al ingles y responder preguntas abiertas en 3-4 oraciones.\n"
+        "  6. REGLAS DE CALIDAD (v1.5.5): (a) `find_error`: MAXIMO 1 error atomico por oracion (NUNCA 2 simultaneos, p.ej. "
+        "concordancia + cuantificador en 'There is any books'), evaluando estrictamente la gramatica/vocabulario del nodo actual; "
+        "`allow_no_error` siempre `true`. (b) `translate`: la oracion fuente va en ESPANOL (p.ej. Traduce al ingles: "
+        "\"Estudio ingles todas las tardes.\"), NUNCA ya en ingles. (c) `speaking_prompt`: el enunciado nombra 2-3 puntos "
+        "concretos a responder y puede incluir `\"interaction_data\": {\"question_es\": \"traduccion natural al espanol\"}`. "
+        "(d) PROHIBIDO numerar `question` ('1. ', '5. ') y repetir preguntas con el mismo texto dentro del nodo.\n"
     )
 
 
@@ -2010,6 +2018,7 @@ def _generate_nodes_with_ai(
                 for p_idx, p in enumerate(raw_prompts[:prompt_cap], start=1)
                 if isinstance(p, dict)
             ]
+            clean_prompts = finalize_eval_prompts(clean_prompts)
 
             if engine_type == "language_studio":
                 has_lang_challenge = any(
@@ -2509,6 +2518,7 @@ def _generate_multipass_nodes_with_ai(
                     for p_idx, p in enumerate(raw_prompts[:prompt_cap], start=1)
                     if isinstance(p, dict)
                 ]
+                clean_prompts = finalize_eval_prompts(clean_prompts)
 
                 if engine_type == "language_studio":
                     has_lang_challenge = any(
@@ -2924,6 +2934,7 @@ def _generate_append_nodes_with_ai(
                 for p_idx, p in enumerate(raw_prompts[:prompt_cap], start=1)
                 if isinstance(p, dict)
             ]
+            clean_prompts = finalize_eval_prompts(clean_prompts)
             if engine_type == "language_studio":
                 has_lang_challenge = any(
                     cp.get("challenge_type") in LANGUAGE_CHALLENGE_TYPES
