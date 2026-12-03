@@ -2,6 +2,17 @@
 
 Motor open-source y local-first de estudio activo: convierte tus apuntes en árboles de habilidades (`0/3 -> 3/3`) con evaluación socrática a ciegas (aprobación `>= 7/10`), laboratorio de código interactivo (*Code Lab*), planificador de rutas de examen con detección de vacíos, voz neural sincronizada palabra por palabra y chat tutor transversal.
 
+## Capturas de pantalla
+
+### Árbol de habilidades interactivo, Modo Cine y voz neural (`edge-tts`)
+![Árbol de habilidades en modo oscuro](docs/screenshots/arbol-ia-oscuro.jpg)
+
+### Enrutamiento multi-IA gratuito (BYOK · Costo `$0`: Groq, Gemini Free y Ollama local)
+![Configuración de IA BYOK](docs/screenshots/config-ia-byok.jpg)
+
+### Malla curricular interactiva y soporte completo Claro / Oscuro
+![Malla curricular modo claro](docs/screenshots/malla-claro.jpg)
+
 ## ¿Por qué existe Brotal?
 
 Hoy casi todos los estudiantes usamos la IA como un chat pasivo que resume PDFs o directamente nos resuelve la tarea. Eso genera una peligrosa **ilusión de competencia**: al leer la respuesta de la IA todo parece claro, pero frente a la hoja en blanco del examen no sabemos por dónde empezar.
