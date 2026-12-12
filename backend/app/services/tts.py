@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.config import tts_cache_dir
+from app.services.math_verifier import preprocess_math_markdown
 
 DEFAULT_VOICES = (
     "es-CL-LorenzoNeural",
@@ -71,13 +72,19 @@ def _strip_markdown_tables(text: str) -> str:
 
 
 def strip_code_blocks_and_markdown_for_tts(text: str) -> str:
-    """Elimina bloques cercados ```...```, tablas Markdown y marcadores ** y ` para que TTS sintetice solo la prosa."""
+    """Elimina bloques ```...```, bloques $$...$$, formulas inline $...$, tablas y marcadores ** / ` para TTS."""
     if not text:
         return ""
     without_fences = re.sub(r"```[\s\S]*?```", "\n\n", text)
     without_fences = re.sub(r"```[\s\S]*$", "", without_fences)
-    without_tables = _strip_markdown_tables(without_fences)
-    without_md = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", without_tables)
+    without_display_math = re.sub(r"\$\$[\s\S]*?\$\$", "\n\n", without_fences)
+    without_display_math = re.sub(r"\$\$[\s\S]*$", "", without_display_math)
+    without_tables = _strip_markdown_tables(without_display_math)
+    # Proteger montos monetarios ($100.000) antes de limpiar formulas inline $...$
+    currency_safe = preprocess_math_markdown(without_tables)
+    without_inline_math = re.sub(r"(?<!\\)\$(?:\\.|[^$\\\n])+?(?<!\\)\$", " ", currency_safe)
+    without_inline_math = without_inline_math.replace(r"\$", "$")
+    without_md = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", without_inline_math)
     without_md = without_md.replace("**", "")
     without_md = re.sub(r"`([^`\n]+)`", r"\1", without_md)
     without_md = without_md.replace("`", "")
@@ -85,6 +92,7 @@ def strip_code_blocks_and_markdown_for_tts(text: str) -> str:
     paragraphs: list[str] = []
     for raw_p in re.split(r"\n{2,}", without_md):
         clean_p = re.sub(r"[ \t]+", " ", raw_p).strip()
+        clean_p = re.sub(r"\s+([,.;:!?])", r"\1", clean_p)
         if clean_p:
             paragraphs.append(clean_p)
     return "\n\n".join(paragraphs)

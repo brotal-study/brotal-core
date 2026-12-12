@@ -39,6 +39,7 @@ import {
 } from '../../api/study'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
+import { InlineMath, MathBlock, MathText } from '../common/MathText'
 import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import { getLanguageExtension } from './CodeChallengeInput'
 import CinemaReelModal from './CinemaReelModal'
@@ -186,7 +187,10 @@ export default function StoryTab({
 }: Props) {
   const resolvedEngine = engineType || 'concept_tree'
   const isCodeLab = resolvedEngine === 'code_lab'
-  const supportsCinemaReel = resolvedEngine === 'code_lab' || resolvedEngine === 'concept_tree'
+  const supportsCinemaReel =
+    resolvedEngine === 'code_lab' ||
+    resolvedEngine === 'concept_tree' ||
+    resolvedEngine === 'math_lab'
   const explanationStyle = useStudyStore((s) => s.explanationStyle)
   const setExplanationStyle = useStudyStore((s) => s.setExplanationStyle)
   const speech = useSpeech(node.story_script)
@@ -681,14 +685,16 @@ export default function StoryTab({
       {!worldMetaphor && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="min-w-0 flex-1 break-words text-sm text-slate-600 dark:text-slate-300">
-            {node.summary}
+            <MathText text={node.summary} inline />
           </p>
           {regenerateControls}
         </div>
       )}
 
       {worldMetaphor && (
-        <p className="break-words text-sm text-slate-600 dark:text-slate-300">{node.summary}</p>
+        <p className="break-words text-sm text-slate-600 dark:text-slate-300">
+          <MathText text={node.summary} inline />
+        </p>
       )}
 
       {regenerating && (
@@ -892,9 +898,19 @@ export default function StoryTab({
                 key={`table-${bIdx}`}
                 headers={block.headers}
                 rows={block.rows}
-                accentTone={resolvedEngine === 'language_studio' ? 'teal' : 'indigo'}
+                accentTone={
+                  resolvedEngine === 'language_studio'
+                    ? 'teal'
+                    : resolvedEngine === 'math_lab'
+                      ? 'violet'
+                      : 'indigo'
+                }
               />
             )
+          }
+
+          if (block.type === 'math') {
+            return <MathBlock key={`math-${bIdx}`} latex={block.latex} />
           }
 
           const pSentences = block.sentences
@@ -913,6 +929,42 @@ export default function StoryTab({
                     }`}
                   >
                     {s.words.map((w, wIdx) => {
+                      if (w.inlineMath) {
+                        const firstSpokenWord = s.words.find((sw) => sw.globalWordIndex >= 0)
+                        return (
+                          <span key={`m-${s.globalIndex}-${w.wordInSentenceIndex}`}>
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              title="Fórmula matemática (clic para saltar a esta oración en el audio)"
+                              onClick={() =>
+                                void handleWordClick(
+                                  firstSpokenWord ? firstSpokenWord.globalWordIndex : 0,
+                                  s.globalIndex,
+                                )
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  void handleWordClick(
+                                    firstSpokenWord ? firstSpokenWord.globalWordIndex : 0,
+                                    s.globalIndex,
+                                  )
+                                }
+                              }}
+                              className={`mx-0.5 inline-block cursor-pointer rounded px-1 py-0.5 align-baseline transition-colors hover:bg-violet-100/70 dark:hover:bg-violet-900/40 ${
+                                w.highlighted
+                                  ? 'bg-amber-100/75 dark:bg-amber-900/35'
+                                  : ''
+                              }`}
+                            >
+                              <InlineMath latex={w.text} />
+                            </span>
+                            {wIdx < s.words.length - 1 ? ' ' : ''}
+                          </span>
+                        )
+                      }
+
                       const isActiveWord = activeWordIndex === w.globalWordIndex
                       return (
                         <span key={w.globalWordIndex}>
@@ -1230,27 +1282,7 @@ function StoryCodeBlock({
 }
 
 function renderInlineCellText(raw: string) {
-  const tokens = raw.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).filter(Boolean)
-  return tokens.map((tok, i) => {
-    if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
-      return (
-        <strong key={i} className="font-semibold text-slate-950 dark:text-white">
-          {tok.slice(2, -2)}
-        </strong>
-      )
-    }
-    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
-      return (
-        <code
-          key={i}
-          className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.88em] text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-        >
-          {tok.slice(1, -1)}
-        </code>
-      )
-    }
-    return <span key={i}>{tok}</span>
-  })
+  return <MathText text={raw} inline />
 }
 
 export function StoryTableCard({
@@ -1260,16 +1292,20 @@ export function StoryTableCard({
 }: {
   headers: string[]
   rows: string[][]
-  accentTone?: 'teal' | 'indigo'
+  accentTone?: 'teal' | 'indigo' | 'violet'
 }) {
   const headerClasses =
     accentTone === 'teal'
       ? 'bg-teal-50/90 text-teal-950 dark:bg-teal-950/55 dark:text-teal-100'
-      : 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-950/55 dark:text-indigo-100'
+      : accentTone === 'violet'
+        ? 'bg-violet-50/90 text-violet-950 dark:bg-violet-950/55 dark:text-violet-100'
+        : 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-950/55 dark:text-indigo-100'
   const borderClasses =
     accentTone === 'teal'
       ? 'border-teal-200/90 dark:border-teal-800/70'
-      : 'border-indigo-200/90 dark:border-indigo-800/70'
+      : accentTone === 'violet'
+        ? 'border-violet-200/90 dark:border-violet-800/70'
+        : 'border-indigo-200/90 dark:border-indigo-800/70'
 
   return (
     <div

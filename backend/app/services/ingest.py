@@ -28,6 +28,7 @@ from app.services import ai_router
 from app.services.ai_router import (
     ALL_VALID_CHALLENGE_TYPES,
     LANGUAGE_CHALLENGE_TYPES,
+    MATH_CHALLENGE_TYPES,
     AiProviderError,
     _fallback_language_story_examples,
     _fallback_story_code_block,
@@ -157,13 +158,75 @@ _ENGLISH_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"\b(?:fill\s+in\s+the\s+blanks?|complete\s+the\s+sentences?)\b", re.IGNORECASE), 3),
 ]
 
+_MATH_CODE_RE = re.compile(
+    r"^(?:(?:MAT|FIS|EST|ECO|FIN)[-_\s]*\d+[A-Z0-9-]*|INF313[26])$",
+    re.IGNORECASE,
+)
+_MATH_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"c[aá]lculo|[aá]lgebra(?:\s+lineal)?|ecuaciones?\s+diferenciales?|matem[aá]ticas?(?:\s+discretas?)?"
+    r"|f[ií]sica|mec[aá]nica|electromagnetismo|termodin[aá]mica"
+    r"|econom[ií]a|finanzas|ingenier[ií]a\s+econ[oó]mica|evaluaci[oó]n\s+de\s+proyectos"
+    r"|optimizaci[oó]n|investigaci[oó]n\s+de\s+operaciones|programaci[oó]n\s+lineal"
+    r"|probabilidades?|estad[ií]stica|inferencia\s+estad[ií]stica|m[eé]todos?\s+num[eé]ricos?|an[aá]lisis\s+num[eé]rico"
+    r")\b",
+    re.IGNORECASE,
+)
+_MATH_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"\$\$[\s\S]{2,}?\$\$"), 5),
+    (
+        re.compile(
+            r"\\(?:frac|dfrac|int|sum|prod|lim|sqrt|partial|nabla|infty|begin\{(?:aligned|matrix|pmatrix|bmatrix|cases)\})"
+        ),
+        5,
+    ),
+    # Acronimos financieros en mayuscula exacta para evitar falsos positivos (ej. verbo "van" en espanol)
+    (re.compile(r"\b(?:VAN|TIR|NPV|IRR|WACC|CAPM)\b"), 4),
+    (
+        re.compile(
+            r"\b(?:tasa\s+de\s+descuento|valor\s+actual\s+neto|tasa\s+interna\s+de\s+retorno|flujo\s+de\s+caja|amortizaci[oó]n|inter[eé]s\s+compuesto|anualidad)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (
+        re.compile(
+            r"\b(?:derivada|integral|l[ií]mite|matriz|determinante|autovalor|eigenvalor|vector\s+propio|gradiente|jacobiano|hessiano|laplace|fourier|taylor)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (
+        re.compile(
+            r"\b(?:varianza|desviaci[oó]n\s+est[aá]ndar|esperanza\s+matem[aá]tica|distribuci[oó]n\s+(?:normal|binomial|poisson|exponencial|chi|t\s+de\s+student)|prueba\s+de\s+hip[oó]tesis|hip[oó]tesis\s+nula|p-?valor|intervalo\s+de\s+confianza|regresi[oó]n\s+lineal|covarianza|correlaci[oó]n|teorema\s+de\s+bayes)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (
+        re.compile(
+            r"\b(?:simplex|programaci[oó]n\s+lineal|funci[oó]n\s+objetivo|restricciones?\s+lineales?|dualidad|lagrangiano|multiplicadores?\s+de\s+lagrange|kkt|condiciones?\s+de\s+optimalidad|maximizar|minimizar\s+sujeto\s+a)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (
+        re.compile(
+            r"\b(?:fuerza\s+neta|aceleraci[oó]n|cinem[aá]tica|din[aá]mica|ley\s+de\s+(?:newton|ohm|coulomb|faraday|gauss|kirchhoff)|campo\s+el[eé]ctrico|campo\s+magn[eé]tico|energ[ií]a\s+cin[eé]tica|trabajo\s+mec[aá]nico|momento\s+lineal|torque)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (re.compile(r"(?:^|[\s(])(?:f'\(x\)|dy/dx|df/dx|E\[[A-Z]\]|Var\([A-Z]\)|P\([A-Z]\s*[=<>≤≥])"), 4),
+]
+
 
 def detect_engine_type(
     course_code: str,
     title: str,
     chunks: list[ExtractedChunk] | list[Any],
 ) -> tuple[str, str]:
-    """Detecta de forma liviana ('language_studio', 'en'), ('code_lab', lang) o ('concept_tree', 'text')."""
+    """Detecta de forma liviana ('language_studio', 'en'), ('code_lab', lang), ('math_lab', lang) o ('concept_tree', 'text')."""
     clean_code = course_code.strip()
     clean_title = title.strip()
     header_text = f"{clean_code} {clean_title}".strip()
@@ -191,49 +254,60 @@ def detect_engine_type(
         if pat.search(header_text):
             english_score += weight * 2
 
+    has_math_code = bool(_MATH_CODE_RE.match(clean_code))
+    has_math_title = bool(_MATH_TITLE_RE.search(clean_title))
+    math_score = 0
+    for pat, weight in _MATH_PATTERNS:
+        matches = len(pat.findall(combined))
+        if matches:
+            math_score += weight * min(matches, 4)
+        if pat.search(header_text):
+            math_score += weight * 2
+
     scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0, "r": 0}
+    body_scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0, "r": 0}
 
-    for pat, weight in _JAVA_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["java"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["java"] += weight * 2
-
-    for pat, weight in _SQL_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["sql"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["sql"] += weight * 2
-
-    for pat, weight in _PYTHON_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["python"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["python"] += weight * 2
-
-    for pat, weight in _C_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["c"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["c"] += weight * 2
-
-    for pat, weight in _R_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["r"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["r"] += weight * 2
+    lang_pattern_groups: tuple[tuple[str, list[tuple[re.Pattern[str], int]]], ...] = (
+        ("java", _JAVA_PATTERNS),
+        ("sql", _SQL_PATTERNS),
+        ("python", _PYTHON_PATTERNS),
+        ("c", _C_PATTERNS),
+        ("r", _R_PATTERNS),
+    )
+    for lang_key, patterns in lang_pattern_groups:
+        for pat, weight in patterns:
+            matches = len(pat.findall(combined))
+            if matches:
+                scores[lang_key] += weight * min(matches, 4)
+            if pat.search(header_text):
+                scores[lang_key] += weight * 2
+            body_matches = len(pat.findall(body_text))
+            if body_matches:
+                body_scores[lang_key] += weight * min(body_matches, 4)
 
     best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+    best_body_lang, best_body_code_score = max(body_scores.items(), key=lambda kv: kv[1])
     has_title_signal = bool(_GENERIC_CODE_TITLE_RE.search(header_text))
     has_body_title_signal = len(_GENERIC_CODE_TITLE_RE.findall(body_text)) >= 2
 
-    if has_english_code or has_english_title or (english_score >= 6 and english_score > best_score and not has_title_signal):
+    if has_english_code or has_english_title or (
+        english_score >= 6 and english_score > best_score and english_score > math_score and not has_title_signal
+    ):
         return ("language_studio", "en")
+
+    # Regla de precedencia hibrida (v1.6.0):
+    # 1. Si los chunks contienen senales reales y fuertes de codigo en el cuerpo (ej. INF2121 con R real),
+    #    mantener ('code_lab', best_body_lang) en modo auto (KaTeX sigue disponible transversalmente).
+    if best_body_code_score >= 6:
+        return ("code_lab", best_body_lang)
+
+    # 2. Si el ramo es cuantitativo (MAT/FIS/EST/ECO/FIN/INF3132/INF3136, titulo o densidad matematica >= 6)
+    #    y no domina codigo real en el cuerpo -> ('math_lab', lang si hay codigo ligero en cuerpo o 'text').
+    if has_math_code or has_math_title or math_score >= 6:
+        body_has_code = best_body_code_score >= 4 or (
+            best_body_code_score >= 3 and _text_contains_code_signals(body_text, best_body_lang)
+        )
+        return ("math_lab", best_body_lang if body_has_code else "text")
 
     if best_score >= 4 or has_title_signal or (best_score >= 3 and has_body_title_signal):
         if best_score == 0:
@@ -1052,6 +1126,154 @@ def _build_fallback_language_studio_prompts(
     return selected
 
 
+def _build_fallback_math_lab_prompts(
+    *,
+    branch: str,
+    title: str,
+    course_title: str,
+    key_phrases: list[str],
+    node_index: int = 1,
+) -> list[dict[str, Any]]:
+    """Construye eval_prompts deterministas para `math_lab` (numeric_solve, step_derivation, math_error, concept)."""
+    p1 = key_phrases[0][:160]
+    p2 = key_phrases[min(1, len(key_phrases) - 1)][:160]
+    idx0 = max(0, node_index - 1)
+
+    numeric_prompt: dict[str, Any] = {
+        "id": "q1",
+        "question": (
+            f"Calcula numéricamente el valor esperado para un caso aplicado de **{title}** en {course_title} "
+            f"(ej. tasa efectiva / razón de cambio con entrada base $x_0 = 100$ y factor $1.25$) mostrando tus pasos."
+        ),
+        "rubric_points": [
+            f"Plantea la ecuación correcta de {title} con sus variables y unidades",
+            "Obtiene el valor numérico final correcto ($125$) dentro de la tolerancia",
+        ],
+        "challenge_type": "numeric_solve",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "expected_value": 125.0,
+            "tolerance_rel": 0.02,
+            "tolerance_abs": 1e-4,
+            "requires_steps": True,
+        },
+    }
+    derivation_prompt: dict[str, Any] = {
+        "id": "q2",
+        "question": (
+            f"Plantea y deriva paso a paso la expresión formal de **{title}** ({course_title}), "
+            "indicando el significado de cada variable y los supuestos del modelo."
+        ),
+        "rubric_points": [
+            p1,
+            f"Justifica cada transformación algebraica o paso lógico en {title}",
+        ],
+        "challenge_type": "step_derivation",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "variables": ["x", "y"],
+        },
+    }
+    error_prompt: dict[str, Any] = {
+        "id": "q3",
+        "question": (
+            f"Revisa la siguiente resolución paso a paso sobre **{title}**: haz clic en el paso que contiene "
+            "el error matemático y escribe la corrección."
+        ),
+        "rubric_points": [
+            "Identifica exactamente el paso donde se rompe la equivalencia matemática",
+            "Propone la expresión corregida con signos y operaciones válidas",
+        ],
+        "challenge_type": "math_error",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "steps": [
+                f"Paso 1: Se plantea la relación base de {title}: $y = \\frac{{a}}{{1 + r}}$ con $a = 120$ y $r = 0.20$.",
+                "Paso 2: Al despejar el denominador se multiplica en vez de dividir: $y = 120 \\times 1.20$.",
+                "Paso 3: Se concluye $y = 144$.",
+            ],
+            "error_step_index": 1,
+            "correction_latex": "y = \\frac{120}{1.20} = 100",
+            "allow_no_error": True,
+        },
+    }
+    concept_prompt: dict[str, Any] = {
+        "id": "q4",
+        "question": (
+            f"Discriminación de modelos ({title}): ¿en qué condiciones se aplica este enfoque en {course_title} "
+            "y cuándo fallaría o requeriría otro modelo?"
+        ),
+        "rubric_points": [
+            p2,
+            f"Distingue supuestos de validez e interpretación de resultados en {title}",
+        ],
+        "challenge_type": "concept",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": None,
+    }
+
+    if branch == "practice":
+        extra_numeric: dict[str, Any] = {
+            "id": "q5",
+            "question": (
+                f"Caso integrador ({title}): si una magnitud crece de $80$ a $100$, calcula la variación porcentual "
+                "relativa expresada como proporción o porcentaje (ej. `25%` o `0.25`)."
+            ),
+            "rubric_points": [
+                "Aplica correctamente la variación relativa $\\frac{V_f - V_i}{V_i}$",
+                "Entrega el valor numérico exacto ($0.25$ o $25\\%$)",
+            ],
+            "challenge_type": "numeric_solve",
+            "language": "text",
+            "starter_code": None,
+            "interaction_data": {
+                "expected_value": 0.25,
+                "tolerance_rel": 0.02,
+                "tolerance_abs": 1e-4,
+                "requires_steps": True,
+            },
+        }
+        extra_deriv: dict[str, Any] = {
+            "id": "q6",
+            "question": (
+                f"Síntesis de examen ({title}): construye la deducción general conectando los supuestos previos "
+                f"de {course_title} y explica cómo verificar la coherencia dimensional o de signo del resultado."
+            ),
+            "rubric_points": [
+                p1,
+                "Verifica signos, dominio o consistencia dimensional del resultado final",
+            ],
+            "challenge_type": "step_derivation",
+            "language": "text",
+            "starter_code": None,
+            "interaction_data": {
+                "variables": ["x", "r", "t"],
+            },
+        }
+        selected = [
+            numeric_prompt,
+            error_prompt,
+            derivation_prompt,
+            concept_prompt,
+            extra_numeric,
+            extra_deriv,
+        ]
+    elif idx0 % 3 == 0:
+        selected = [numeric_prompt, derivation_prompt, concept_prompt]
+    elif idx0 % 3 == 1:
+        selected = [derivation_prompt, error_prompt, concept_prompt]
+    else:
+        selected = [numeric_prompt, error_prompt, derivation_prompt]
+
+    for q_idx, item in enumerate(selected, start=1):
+        item["id"] = f"q{q_idx}"
+    return selected
+
+
 def _normalize_prompt_item(
     raw_prompt: dict[str, Any],
     *,
@@ -1078,13 +1300,30 @@ def _normalize_prompt_item(
         raw_lang = "en"
     if engine_type == "language_studio" or challenge_type in LANGUAGE_CHALLENGE_TYPES:
         language = "en"
+    elif challenge_type in MATH_CHALLENGE_TYPES:
+        language = "text"
     elif raw_lang in _ALL_PROMPT_LANGUAGES:
         language = raw_lang
     else:
-        language = default_language if engine_type == "code_lab" else "text"
+        language = (
+            default_language
+            if (
+                engine_type == "code_lab"
+                or (
+                    engine_type == "math_lab"
+                    and challenge_type in ("trace", "debug", "implement")
+                    and default_language in _CODE_LANGUAGES
+                )
+            )
+            else "text"
+        )
 
     starter_raw = raw_prompt.get("starter_code")
-    if isinstance(starter_raw, str) and challenge_type not in LANGUAGE_CHALLENGE_TYPES:
+    if (
+        isinstance(starter_raw, str)
+        and challenge_type not in LANGUAGE_CHALLENGE_TYPES
+        and challenge_type not in MATH_CHALLENGE_TYPES
+    ):
         starter_code: str | None = starter_raw.strip()
     else:
         starter_code = None
@@ -1452,10 +1691,11 @@ def append_chunks_in_fts(conn: sqlite3.Connection, course_id: str, chunks: list[
 
 
 def _strip_bullet_lists(story: str) -> str:
-    """Convierte cualquier linea con viñetas en prosa fluida preservando bloques de codigo cercados."""
+    """Convierte cualquier linea con viñetas en prosa fluida preservando bloques de codigo y bloques $$...$$."""
     lines = story.splitlines()
     cleaned_lines: list[str] = []
     in_code_block = False
+    in_math_block = False
     for ln in lines:
         stripped = ln.strip()
         if stripped.startswith("```"):
@@ -1463,6 +1703,16 @@ def _strip_bullet_lists(story: str) -> str:
             cleaned_lines.append(stripped)
             continue
         if in_code_block:
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 2:
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if stripped == "$$" or (not in_math_block and stripped.startswith("$$")) or (in_math_block and stripped.endswith("$$")):
+            in_math_block = not in_math_block
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if in_math_block:
             cleaned_lines.append(ln.rstrip())
             continue
         if not stripped:
@@ -1639,6 +1889,18 @@ def _build_fallback_story(
             f"y nunca `\"She doesn't studies\"`). Al responder en el examen de {course_title}, verifica primero quién "
             f"es el sujeto y si el sustantivo es contable o incontable."
         )
+    if engine_type == "math_lab":
+        return _strip_bullet_lists(
+            f"En **{title}** dentro de {course_title}, modelamos cuantitativamente las relaciones clave extraídas "
+            f"de tus apuntes: {text_snippet[:440]}. Antes de sustituir valores, identifica con claridad las "
+            f"**variables de entrada**, sus **unidades** y las **condiciones de validez**: {key_phrases[0]}.\n\n"
+            "$$\n"
+            "\\text{Modelo} :\\; y = f(x_1, x_2, \\dots, x_n)\n"
+            "$$\n\n"
+            f"Ejemplo resuelto (Worked Example): al aplicar **{title}** en {course_title}, plantea primero la "
+            f"ecuación simbólica completa, sustituye los datos verificando que {key_phrases[1]} y comprueba el "
+            f"**signo**, la **escala** y las **unidades** del resultado final antes de redondear."
+        )
     code_section = (
         f"\n\n{_fallback_story_code_block(title, default_language)}\n\n"
         if engine_type == "code_lab" and _text_contains_code_signals(text_snippet, default_language)
@@ -1774,6 +2036,14 @@ def _fallback_nodes_from_chunks(
 
         if engine_type == "language_studio":
             eval_prompts = _build_fallback_language_studio_prompts(
+                branch=branch,
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=i,
+            )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
                 branch=branch,
                 title=title,
                 course_title=course_title,
@@ -2208,6 +2478,44 @@ def _language_studio_architect_rules() -> str:
     )
 
 
+def _math_lab_architect_rules(default_language: str) -> str:
+    hybrid_clause = (
+        f"- NODO HIBRIDO OPCIONAL (lenguaje detectado: `{default_language}`): Si y SOLO SI los chunks de un nodo "
+        f"contienen codigo real en `{default_language}`, puedes incluir como maximo 1 reto opcional de codigo "
+        f"(`\"challenge_type\": \"debug\" | \"implement\" | \"trace\"`, `\"language\": \"{default_language}\"`) junto a "
+        f"los retos matematicos. PROHIBIDO inventar codigo o retos de programacion en nodos cuyos apuntes no tengan codigo real.\n"
+        if default_language in _CODE_LANGUAGES
+        else "- PROHIBIDO ABSOLUTO inventar bloques de codigo o retos de programacion (`debug`/`implement`/`trace`): este ramo es cuantitativo puro (`\"language\": \"text\"`, `\"starter_code\": null`).\n"
+    )
+    return (
+        "\nMODO ESPECIAL `math_lab` ACTIVO (Matematicas / Estadistica / Fisica / Economia y Finanzas / Optimizacion):\n"
+        "- WORKED EXAMPLES Y FORMULAS LATEX EN `story_script` (SOLO EN `branch: \"theory\"`):\n"
+        "  * Explica cada tema combinando intuicion + ecuacion formal en bloque `$$...$$` + **1 Worked Example** "
+        "(ejemplo numerico o algebraico resuelto paso a paso) que muestre que significa cada variable, sus unidades "
+        "y la trampa tipica de signo, escala o despeje.\n"
+        "  * Usa `$...$` para expresiones matematicas inline y `$$...$$` para ecuaciones centrales. Escribe montos "
+        "monetarios normalmente (ej. `$100.000`, `$120.000`) sin encerrar prosa dentro de `$`.\n"
+        "  * Cuando convenga comparar modelos, formulas o distribuciones, incluye 1 tabla Markdown compacta.\n"
+        "- ARQUITECTURA DE RETOS (`eval_prompts`, `\"language\": \"text\"`, `\"starter_code\": null`):\n"
+        "  * En `branch: \"theory\"`: genera 2 a 3 `eval_prompts` mezclando `numeric_solve`, `step_derivation`, "
+        "`math_error` y `concept` (discriminacion de modelos: cuando aplica un metodo vs otro, supuestos e interpretacion).\n"
+        "  * En `branch: \"practice\"` (Taller / Simulacro de Certamen): `story_script` es SOLO un briefing de 2 a 4 lineas "
+        "y genera **6 a 8 `eval_prompts`** variados mezclando `numeric_solve`, `step_derivation`, `math_error` y `concept`.\n"
+        "- CONTRATO DE `interaction_data` PARA RETOS MATEMATICOS:\n"
+        "  1. `\"challenge_type\": \"numeric_solve\"` (calculo numerico/estadistico/financiero verificable): DEBE incluir "
+        "`\"interaction_data\": {\"expected_value\": <numero float o int exacto>, \"tolerance_rel\": 0.02, \"tolerance_abs\": 0.0001, "
+        "\"unit\": \"unidad opcional ej. CLP, %, m/s\", \"requires_steps\": true}`.\n"
+        "  2. `\"challenge_type\": \"step_derivation\"` (planteamiento/desarrollo algebraico, probabilistico u optimizacion): "
+        "incluye `\"interaction_data\": {\"expected_latex\": \"expresion o ecuacion clave\", \"variables\": [\"x\", \"r\"]}`.\n"
+        "  3. `\"challenge_type\": \"math_error\"` (analisis de error: cazar el paso erroneo y corregirlo): DEBE incluir "
+        "`\"interaction_data\": {\"steps\": [\"Paso 1: ...\", \"Paso 2: ...\", \"Paso 3: ...\"], \"error_step_index\": <indice 0-based o null>, "
+        "\"correction_latex\": \"paso corregido en LaTeX\", \"allow_no_error\": true}`.\n"
+        "  4. `\"challenge_type\": \"concept\"` (`\"interaction_data\": null`): discriminacion de modelos, supuestos, "
+        "interpretacion economica/fisica/estadistica de parametros.\n"
+        f"{hybrid_clause}"
+    )
+
+
 def _generate_nodes_with_ai(
     *,
     course_code: str,
@@ -2231,6 +2539,9 @@ def _generate_nodes_with_ai(
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
         lang_hint = "en"
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
+        lang_hint = default_language if default_language in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
         lang_hint = default_language
@@ -2239,18 +2550,25 @@ def _generate_nodes_with_ai(
         lang_hint = "text"
 
     impl_placeholder = _code_lab_comment_placeholder(lang_hint)
-    prompt_examples_json = (
-        '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
-        '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}},\n'
-        '        {"id": "q3", "question": "Escucha el dictado en ingles y transcribe exactamente lo que oyes.", "rubric_points": ["...", "..."], "challenge_type": "dictation", "language": "en", "starter_code": null, "interaction_data": {"audio_text": "There aren\'t any notebooks on the desk.", "accent": "us", "hint_es": "Cuida la contraccion negativa y el plural."}},\n'
-        '        {"id": "q4", "question": "Translate into natural English: \'Ella estudia todos los dias en la biblioteca.\'", "rubric_points": ["...", "..."], "challenge_type": "translate", "language": "en", "starter_code": null, "interaction_data": null}\n'
-        if engine_type == "language_studio"
-        else (
+    if engine_type == "language_studio":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
+            '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}},\n'
+            '        {"id": "q3", "question": "Escucha el dictado en ingles y transcribe exactamente lo que oyes.", "rubric_points": ["...", "..."], "challenge_type": "dictation", "language": "en", "starter_code": null, "interaction_data": {"audio_text": "There aren\'t any notebooks on the desk.", "accent": "us", "hint_es": "Cuida la contraccion negativa y el plural."}},\n'
+            '        {"id": "q4", "question": "Translate into natural English: \'Ella estudia todos los dias en la biblioteca.\'", "rubric_points": ["...", "..."], "challenge_type": "translate", "language": "en", "starter_code": null, "interaction_data": null}\n'
+        )
+    elif engine_type == "math_lab":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Inviertes $100.000 hoy y recibes $121.000 en 2 anos con tasa $r = 10\\\\%$. Calcula el $VAN$.", "rubric_points": ["Plantea $VAN = -100.000 + \\\\frac{121.000}{(1+0.10)^2}$", "Obtiene $VAN = 0$ CLP"], "challenge_type": "numeric_solve", "language": "text", "starter_code": null, "interaction_data": {"expected_value": 0, "tolerance_rel": 0.02, "tolerance_abs": 0.01, "unit": "CLP", "requires_steps": true}},\n'
+            '        {"id": "q2", "question": "Deriva la funcion $f(x) = 3x^2 + 2x - 5$ paso a paso.", "rubric_points": ["Aplica regla de la potencia", "Obtiene $f\'(x) = 6x + 2$"], "challenge_type": "step_derivation", "language": "text", "starter_code": null, "interaction_data": {"expected_latex": "f\'(x) = 6x + 2", "variables": ["x"]}},\n'
+            '        {"id": "q3", "question": "Identifica el paso erroneo en el calculo del valor presente y corrigelo.", "rubric_points": ["Detecta el error en el Paso 2", "Divide por $(1+r)$ en vez de multiplicar"], "challenge_type": "math_error", "language": "text", "starter_code": null, "interaction_data": {"steps": ["Paso 1: $VP = \\\\frac{110.000}{1+0.10}$", "Paso 2: $VP = 110.000 \\\\times 1.10$", "Paso 3: $VP = 121.000$"], "error_step_index": 1, "correction_latex": "VP = \\\\frac{110.000}{1.10} = 100.000", "allow_no_error": true}}\n'
+        )
+    else:
+        prompt_examples_json = (
             f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
             f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}},\n'
             f'        {{"id": "q3", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "implement", "language": "{lang_hint}", "starter_code": "{impl_placeholder}"}}\n'
         )
-    )
 
     system_prompt = (
         "Eres el Arquitecto Pedagogico de Brotal. Convierte apuntes universitarios en un Arbol de Habilidades "
@@ -2544,6 +2862,14 @@ def _fallback_batch_nodes_from_chunks(
                 key_phrases=key_phrases,
                 node_index=t_idx,
             )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
+                branch="theory",
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=t_idx,
+            )
         elif engine_type == "code_lab" and _text_contains_code_signals(text_snippet, default_language):
             eval_prompts = _build_fallback_code_lab_prompts(
                 branch="theory",
@@ -2629,6 +2955,14 @@ def _fallback_batch_nodes_from_chunks(
             key_phrases=p_key_phrases,
             node_index=batch_index,
         )
+    elif engine_type == "math_lab":
+        p_prompts = _build_fallback_math_lab_prompts(
+            branch="practice",
+            title=p_title,
+            course_title=course_title,
+            key_phrases=p_key_phrases,
+            node_index=batch_index,
+        )
     elif engine_type == "code_lab" and batch_has_code:
         p_prompts = _build_fallback_code_lab_prompts(
             branch="practice",
@@ -2684,6 +3018,9 @@ def _generate_multipass_nodes_with_ai(
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
         lang_hint = "en"
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
+        lang_hint = default_language if default_language in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
         lang_hint = default_language
@@ -2691,15 +3028,21 @@ def _generate_multipass_nodes_with_ai(
         engine_extra = ""
         lang_hint = "text"
 
-    prompt_examples_json = (
-        '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
-        '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}}\n'
-        if engine_type == "language_studio"
-        else (
+    if engine_type == "language_studio":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
+            '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}}\n'
+        )
+    elif engine_type == "math_lab":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Calcula el valor numerico de $VAN$ para una inversion de $100.000 y flujo de $121.000 a $r=10\\\\%$ en 2 periodos.", "rubric_points": ["Plantea correctamente la formula", "Obtiene el valor numerico exacto"], "challenge_type": "numeric_solve", "language": "text", "starter_code": null, "interaction_data": {"expected_value": 0, "tolerance_rel": 0.02, "tolerance_abs": 0.01, "unit": "CLP", "requires_steps": true}},\n'
+            '        {"id": "q2", "question": "Detecta el paso con error en la resolucion y corrigelo.", "rubric_points": ["Identifica el paso erroneo", "Propone la correccion matematica valida"], "challenge_type": "math_error", "language": "text", "starter_code": null, "interaction_data": {"steps": ["Paso 1: ...", "Paso 2: ...", "Paso 3: ..."], "error_step_index": 1, "correction_latex": "...", "allow_no_error": true}}\n'
+        )
+    else:
+        prompt_examples_json = (
             f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
             f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}}\n'
         )
-    )
 
     all_nodes: list[dict[str, Any]] = []
     global_used_ids: set[str] = set()
@@ -3119,6 +3462,14 @@ def _fallback_append_nodes_from_chunks(
                 key_phrases=key_phrases,
                 node_index=i,
             )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
+                branch=branch,
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=i,
+            )
         elif engine_type == "code_lab" and (
             _text_contains_code_signals(text_snippet, default_language)
             if branch == "theory"
@@ -3198,6 +3549,8 @@ def _generate_append_nodes_with_ai(
     q_rule = question_style_instruction(question_style, world_metaphor)
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
     else:
@@ -3396,7 +3749,7 @@ def ingest_local_files(
     mode: Literal["append", "replace"] = "replace",
     explanation_style: str = "narrative",
     question_style: str = "direct",
-    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio"] = "auto",
+    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"] = "auto",
 ) -> dict[str, Any]:
     """Procesa 1..N archivos locales, indexa en FTS5 y reemplaza o agrega nodos al ramo ('replace' | 'append')."""
     if not files:
@@ -3434,8 +3787,11 @@ def ingest_local_files(
 
     detected_engine, detected_lang = detect_engine_type(clean_code, clean_title, all_chunks)
     if engine_type == "language_studio":
-        effective_engine: Literal["concept_tree", "code_lab", "language_studio"] = "language_studio"
+        effective_engine: Literal["concept_tree", "code_lab", "language_studio", "math_lab"] = "language_studio"
         effective_lang = "en"
+    elif engine_type == "math_lab":
+        effective_engine = "math_lab"
+        effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         effective_engine = "code_lab"
         effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "java"
@@ -3446,6 +3802,9 @@ def ingest_local_files(
         if detected_engine == "language_studio":
             effective_engine = "language_studio"
             effective_lang = "en"
+        elif detected_engine == "math_lab":
+            effective_engine = "math_lab"
+            effective_lang = detected_lang
         elif detected_engine == "code_lab":
             effective_engine = "code_lab"
             effective_lang = detected_lang
@@ -3477,6 +3836,14 @@ def ingest_local_files(
             if existing_row["engine_type"] == "language_studio":
                 effective_engine = "language_studio"
                 effective_lang = "en"
+            elif existing_row["engine_type"] == "math_lab":
+                effective_engine = "math_lab"
+                if detected_lang in _CODE_LANGUAGES:
+                    effective_lang = detected_lang
+                elif existing_lang in _CODE_LANGUAGES:
+                    effective_lang = existing_lang
+                else:
+                    effective_lang = "text"
             elif existing_row["engine_type"] == "code_lab":
                 effective_engine = "code_lab"
                 if detected_lang in _CODE_LANGUAGES:
@@ -3485,7 +3852,11 @@ def ingest_local_files(
                     effective_lang = existing_lang
                 else:
                     effective_lang = "java"
-        elif effective_engine == "code_lab" and detected_lang not in _CODE_LANGUAGES and existing_lang in _CODE_LANGUAGES:
+        elif (
+            effective_engine in ("code_lab", "math_lab")
+            and detected_lang not in _CODE_LANGUAGES
+            and existing_lang in _CODE_LANGUAGES
+        ):
             effective_lang = existing_lang
 
         existing_metaphor = ""

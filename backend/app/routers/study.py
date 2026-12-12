@@ -41,11 +41,13 @@ from app.schemas.study import (
 )
 from app.services.ai_router import (
     LANGUAGE_INTERACTIVE_CHALLENGE_TYPES,
+    MATH_CHALLENGE_TYPES,
     AiProviderError,
     build_prompt_reviews_and_routing,
     dedupe_eval_prompts_by_id_readonly,
     evaluate_day_check_with_ai,
     evaluate_language_fallback_deterministic,
+    evaluate_math_fallback_deterministic,
     evaluate_with_ai,
     generate_cinema_reel_with_ai,
     generate_code_storyboard_with_ai,
@@ -302,8 +304,28 @@ def post_evaluate_node(
                 str(q.get("challenge_type") or "").strip().lower() in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES
                 for q in eval_prompts
             )
+            is_math_fallback = not is_lang_fallback and (
+                (course_row["engine_type"] or "") == "math_lab"
+                or any(
+                    str(q.get("challenge_type") or "").strip().lower() in MATH_CHALLENGE_TYPES
+                    for q in eval_prompts
+                )
+            )
             if is_lang_fallback:
                 fb_res = evaluate_language_fallback_deterministic(
+                    node_title=node_row["title"],
+                    eval_prompts=eval_prompts,
+                    answers_by_prompt=answers_by_prompt,
+                )
+                raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, fb_res["covered_points"])
+                computed_score = float(fb_res["score"])
+                imprecisions = list(fb_res.get("imprecisions") or [])
+                re_explanation = fb_res.get("re_explanation")
+                evaluated_by = "local_fallback"
+                prompt_reviews_raw = list(fb_res.get("prompt_reviews") or [])
+                routing_suggestion = fb_res.get("routing_suggestion")
+            elif is_math_fallback:
+                fb_res = evaluate_math_fallback_deterministic(
                     node_title=node_row["title"],
                     eval_prompts=eval_prompts,
                     answers_by_prompt=answers_by_prompt,
