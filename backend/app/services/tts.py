@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.config import tts_cache_dir
-from app.services.math_verifier import preprocess_math_markdown
+from app.services.math_verifier import (
+    normalize_latex_delimiters,
+    preprocess_math_markdown,
+)
 
 DEFAULT_VOICES = (
     "es-CL-LorenzoNeural",
@@ -72,10 +75,11 @@ def _strip_markdown_tables(text: str) -> str:
 
 
 def strip_code_blocks_and_markdown_for_tts(text: str) -> str:
-    """Elimina bloques ```...```, bloques $$...$$, formulas inline $...$, tablas y marcadores ** / ` para TTS."""
+    """Elimina bloques ```...```, bloques $$...$$ / \\[...\\], formulas inline $...$ / \\(...\\), tablas y marcadores ** / ` para TTS."""
     if not text:
         return ""
-    without_fences = re.sub(r"```[\s\S]*?```", "\n\n", text)
+    normalized = normalize_latex_delimiters(text)
+    without_fences = re.sub(r"```[\s\S]*?```", "\n\n", normalized)
     without_fences = re.sub(r"```[\s\S]*$", "", without_fences)
     without_display_math = re.sub(r"\$\$[\s\S]*?\$\$", "\n\n", without_fences)
     without_display_math = re.sub(r"\$\$[\s\S]*$", "", without_display_math)
