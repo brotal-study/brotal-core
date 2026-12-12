@@ -71,6 +71,145 @@ _CURRENCY_START_RE = re.compile(r"^\$(\d[\d.,]*)(?=$|\s|[,.;:)\]])")
 _MATH_OP_OR_CMD_RE = re.compile(r"(?:\\[a-zA-Z]+|[=+\-*/^_<>|{}()])")
 _PROSE_WORDS_RE = re.compile(r"\b[a-zA-ZáéíóúÁÉÍÓÚñÑ]{3,}\s+[a-zA-ZáéíóúÁÉÍÓÚñÑ]{2,}\b")
 _PROTECTED_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|\$\$[\s\S]*?\$\$|`[^`\n]+`)")
+_LATEX_DISPLAY_DELIM_RE = re.compile(r"(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]")
+_LATEX_INLINE_DELIM_RE = re.compile(r"(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)")
+
+_JUNK_MATH_UNITS: frozenset[str] = frozenset(
+    {
+        "null",
+        "none",
+        "n/a",
+        "na",
+        "adimensional",
+        "dimensionless",
+        "unidades",
+        "unidad",
+        "unit",
+        "units",
+        "z",
+        "z-score",
+        "z score",
+        "puntaje z",
+        "probabilidad",
+        "probability",
+        "sin unidad",
+        "sin unidades",
+        "ninguna",
+        "ninguno",
+        "proporcion",
+        "proporción",
+        "ratio",
+        "razon",
+        "razón",
+        "valor",
+        "numero",
+        "número",
+        "-",
+        "—",
+    }
+)
+
+
+def sanitize_math_unit(raw_unit: Any) -> str | None:
+    """Normaliza `unit` eliminando valores vacios, adimensionales o basura ('null', 'z', 'probabilidad', etc.)."""
+    if raw_unit is None or isinstance(raw_unit, bool):
+        return None
+    cleaned = str(raw_unit).strip()
+    if not cleaned:
+        return None
+    norm = re.sub(r"\s+", " ", cleaned.strip("()[]{}\"'")).strip().lower()
+    if not norm or norm in _JUNK_MATH_UNITS:
+        return None
+    return cleaned
+
+
+def safe_math_tolerances(
+    tolerance_rel: Any = 0.02,
+    tolerance_abs: Any = 1e-4,
+    *,
+    cap_rel_max: float | None = 0.5,
+) -> tuple[float, float]:
+    """Devuelve tolerancias (tol_rel, tol_abs) seguras contra None, negativos o doble 0.0."""
+    if tolerance_rel is None or isinstance(tolerance_rel, bool):
+        tol_rel = 0.02
+    else:
+        try:
+            tol_rel = float(tolerance_rel)
+            if not math.isfinite(tol_rel) or tol_rel < 0.0 or (cap_rel_max is not None and tol_rel > cap_rel_max):
+                tol_rel = 0.02
+        except (TypeError, ValueError):
+            tol_rel = 0.02
+
+    if tolerance_abs is None or isinstance(tolerance_abs, bool):
+        tol_abs = 1e-4
+    else:
+        try:
+            tol_abs = float(tolerance_abs)
+            if not math.isfinite(tol_abs) or tol_abs < 0.0:
+                tol_abs = 1e-4
+        except (TypeError, ValueError):
+            tol_abs = 1e-4
+
+    if tol_rel <= 0.0 and tol_abs <= 0.0:
+        return (0.02, 1e-4)
+    return (tol_rel, tol_abs)
+
+
+def normalize_latex_delimiters(raw: str) -> str:
+    """Convierte delimitadores LaTeX `\\[...\\]` -> `$$...$$` y `\\(...\\)` -> `$...$` fuera de bloques/spans de codigo."""
+    if not raw or (r"\(" not in raw and r"\[" not in raw):
+        return raw
+
+    def _repl_display(match: re.Match[str]) -> str:
+        raw_inner = match.group(1)
+        inner = raw_inner.strip()
+        if not inner:
+            return match.group(0)
+        if "\n" in raw_inner:
+            return f"$$\n{inner}\n$$"
+        return f"$${inner}$$"
+
+    def _repl_inline(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if not inner:
+            return match.group(0)
+        return f"${inner}$"
+
+    parts = _PROTECTED_SEGMENT_RE.split(raw)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+        else:
+            converted = _LATEX_DISPLAY_DELIM_RE.sub(_repl_display, part)
+            converted = _LATEX_INLINE_DELIM_RE.sub(_repl_inline, converted)
+            out.append(converted)
+    return "".join(out)
+
+
+def normalize_eval_prompt_latex(prompt: dict[str, Any]) -> dict[str, Any]:
+    """Normaliza delimitadores LaTeX en `question`, `rubric_points` e `interaction_data` sin tocar `starter_code`."""
+    item = dict(prompt)
+    if isinstance(item.get("question"), str):
+        item["question"] = normalize_latex_delimiters(item["question"])
+    if isinstance(item.get("rubric_points"), list):
+        item["rubric_points"] = [
+            normalize_latex_delimiters(pt) if isinstance(pt, str) else pt
+            for pt in item["rubric_points"]
+        ]
+    idata = item.get("interaction_data")
+    if isinstance(idata, dict):
+        new_idata = dict(idata)
+        if isinstance(new_idata.get("steps"), list):
+            new_idata["steps"] = [
+                normalize_latex_delimiters(s) if isinstance(s, str) else s
+                for s in new_idata["steps"]
+            ]
+        for key in ("expected_latex", "correction_latex", "hint_es"):
+            if isinstance(new_idata.get(key), str):
+                new_idata[key] = normalize_latex_delimiters(new_idata[key])
+        item["interaction_data"] = new_idata
+    return item
 
 
 def _escape_currency_in_line(line: str) -> str:
@@ -152,13 +291,16 @@ def _escape_currency_in_line(line: str) -> str:
 
 
 def preprocess_math_markdown(raw: str) -> str:
-    """Escapa montos monetarios (`$100.000`, `$50`, `$12.500`) como `\\$` fuera de `$$...$$` y codigo.
+    """Normaliza delimitadores `\\(...\\)`/`\\[...\\]` y escapa montos monetarios (`$100.000`, `$50`) como `\\$`.
 
     Espejo exacto en Python del helper `preprocessMathMarkdown` del frontend para tests y TTS.
     """
-    if not raw or "$" not in raw:
+    if not raw:
         return raw
-    parts = _PROTECTED_SEGMENT_RE.split(raw)
+    normalized = normalize_latex_delimiters(raw)
+    if "$" not in normalized:
+        return normalized
+    parts = _PROTECTED_SEGMENT_RE.split(normalized)
     processed: list[str] = []
     for idx, part in enumerate(parts):
         if idx % 2 == 1:
@@ -307,8 +449,10 @@ def _prepare_expression(raw: str, *, prefer_chilean_thousands: bool = True) -> s
     if not s:
         return ""
 
-    # Quitar delimitadores LaTeX externos si el estudiante pego "$...$" o "$$...$$"
+    # Quitar delimitadores LaTeX externos si el estudiante pego "$...$", "$$...$$", "\(...\)" o "\[...\]"
+    s = normalize_latex_delimiters(s)
     s = re.sub(r"^\$+|\$+$", "", s).strip()
+    s = re.sub(r"^\\[\(\[]|\\[\)\]]$", "", s).strip()
     # Quitar comandos visuales inofensivos
     s = s.replace(r"\left", "").replace(r"\right", "").replace(r"\,", "").replace(r"\;", "").replace(r"\ ", " ")
     s = s.replace(r"\%", "%")
@@ -497,8 +641,8 @@ def verify_numeric_answer(
     student_answer: str,
     expected_value: float,
     *,
-    tolerance_rel: float = 0.02,
-    tolerance_abs: float = 1e-4,
+    tolerance_rel: float | None = 0.02,
+    tolerance_abs: float | None = 1e-4,
     unit: str | None = None,
 ) -> dict[str, Any]:
     """Compara deterministicamente la respuesta numerica contra `expected_value`.
@@ -507,8 +651,8 @@ def verify_numeric_answer(
     `{parsed_value, expected_value, is_close, abs_error, rel_error, error_hint}`.
     """
     exp_val = float(expected_value)
-    tol_rel = max(0.0, float(tolerance_rel))
-    tol_abs = max(0.0, float(tolerance_abs))
+    tol_rel, tol_abs = safe_math_tolerances(tolerance_rel, tolerance_abs, cap_rel_max=None)
+    clean_unit = sanitize_math_unit(unit)
     raw_candidate = extract_numeric_candidate(student_answer)
 
     parsed = _parse_single_mode(student_answer, prefer_chilean_thousands=True)
@@ -535,13 +679,21 @@ def verify_numeric_answer(
         if alt_close:
             parsed, is_close, abs_err, rel_err = alt_parsed, alt_close, alt_abs, alt_rel
 
-    # Si la unidad esperada es '%' y expected_value viene expresado en puntos porcentuales (ej. 75 para 75%)
-    unit_is_pct = bool(unit and ("%" in unit or "porc" in unit.lower()))
-    if not is_close and unit_is_pct and "%" in raw_candidate and abs(exp_val) > 1.0:
-        scaled = parsed * 100.0
-        sc_close, sc_abs, sc_rel = _compute_errors(scaled, exp_val, tol_rel, tol_abs)
-        if sc_close:
-            parsed, is_close, abs_err, rel_err = scaled, sc_close, sc_abs, sc_rel
+    # Edge cases de unidad '%':
+    # (a) expected_value en puntos porcentuales (ej. 75 o 0.5 representando 0.5%) cuando el alumno escribe "75%" o "0.5%"
+    # (b) expected_value como proporcion <= 1.0 (ej. 0.75) cuando el alumno escribe "75" guiado por el badge "%"
+    unit_is_pct = bool(clean_unit and ("%" in clean_unit or "porc" in clean_unit.lower()))
+    if not is_close and unit_is_pct:
+        if "%" in raw_candidate:
+            scaled = parsed * 100.0
+            sc_close, sc_abs, sc_rel = _compute_errors(scaled, exp_val, tol_rel, tol_abs)
+            if sc_close:
+                parsed, is_close, abs_err, rel_err = scaled, sc_close, sc_abs, sc_rel
+        elif abs(exp_val) <= 1.0:
+            scaled = parsed / 100.0
+            sc_close, sc_abs, sc_rel = _compute_errors(scaled, exp_val, tol_rel, tol_abs)
+            if sc_close:
+                parsed, is_close, abs_err, rel_err = scaled, sc_close, sc_abs, sc_rel
 
     error_hint: str | None = None
     if not is_close:
@@ -608,13 +760,19 @@ def verify_math_error_answer(
 ) -> dict[str, Any]:
     """Valida deterministicamente si `selected_step_index` coincide con `error_step_index`."""
     data = interaction_data if isinstance(interaction_data, dict) else {}
+    raw_steps = data.get("steps")
+    steps = [str(s).strip() for s in raw_steps if str(s).strip()] if isinstance(raw_steps, list) else []
     raw_expected = data.get("error_step_index")
     expected_idx: int | None
     if isinstance(raw_expected, bool) or raw_expected is None:
         expected_idx = None
     else:
         try:
-            expected_idx = int(raw_expected)
+            parsed_expected = int(raw_expected)
+            if parsed_expected < 0 or (steps and parsed_expected >= len(steps)):
+                expected_idx = None
+            else:
+                expected_idx = parsed_expected
         except (TypeError, ValueError):
             expected_idx = None
 

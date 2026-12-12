@@ -5,6 +5,32 @@ const CURRENCY_START_RE = /^\$(\d[\d.,]*)(?=$|\s|[,.;:)\]])/
 const MATH_OP_OR_CMD_RE = /(?:\\[a-zA-Z]+|[=+\-*/^_<>|{}()])/
 const PROSE_WORDS_RE = /\b[a-zA-ZáéíóúÁÉÍÓÚñÑ]{3,}\s+[a-zA-ZáéíóúÁÉÍÓÚñÑ]{2,}\b/
 const PROTECTED_SEGMENT_RE = /(```[\s\S]*?```|\$\$[\s\S]*?\$\$|`[^`\n]+`)/g
+const LATEX_DISPLAY_DELIM_RE = /(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g
+const LATEX_INLINE_DELIM_RE = /(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g
+
+/**
+ * Convierte delimitadores LaTeX `\[...\]` -> `$$...$$` y `\(...\)` -> `$...$`
+ * exclusivamente fuera de bloques ```...```, bloques `$$...$$` y spans `` `...` ``.
+ */
+export function normalizeLatexDelimiters(raw: string): string {
+  if (!raw || (!raw.includes('\\(') && !raw.includes('\\['))) return raw
+  const parts = raw.split(PROTECTED_SEGMENT_RE)
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part
+      const withDisplay = part.replace(LATEX_DISPLAY_DELIM_RE, (full, rawInner: string) => {
+        const trimmed = rawInner.trim()
+        if (!trimmed) return full
+        return rawInner.includes('\n') ? `$$\n${trimmed}\n$$` : `$$${trimmed}$$`
+      })
+      return withDisplay.replace(LATEX_INLINE_DELIM_RE, (full, inner: string) => {
+        const trimmed = inner.trim()
+        if (!trimmed) return full
+        return `$${trimmed}$`
+      })
+    })
+    .join('')
+}
 
 function escapeCurrencyInLine(line: string): string {
   let out = ''
@@ -101,12 +127,15 @@ function escapeCurrencyInLine(line: string): string {
 }
 
 /**
- * Guarda anti-moneda obligatoria: escapa montos monetarios (`$100.000`, `$50`, `$12.500`)
- * como `\$` fuera de bloques `$$...$$` y codigo, preservando formulas `$...$` validas.
+ * Normaliza delimitadores `\(...\)` / `\[...\]` y aplica guarda anti-moneda obligatoria:
+ * escapa montos monetarios (`$100.000`, `$50`, `$12.500`) como `\$` fuera de `$$...$$` y codigo,
+ * preservando formulas `$...$` validas.
  */
 export function preprocessMathMarkdown(raw: string): string {
-  if (!raw || !raw.includes('$')) return raw
-  const parts = raw.split(PROTECTED_SEGMENT_RE)
+  if (!raw) return raw
+  const normalized = normalizeLatexDelimiters(raw)
+  if (!normalized.includes('$')) return normalized
+  const parts = normalized.split(PROTECTED_SEGMENT_RE)
   return parts
     .map((part, idx) => {
       if (idx % 2 === 1) return part
@@ -115,10 +144,12 @@ export function preprocessMathMarkdown(raw: string): string {
     .join('')
 }
 
-/** Extrae bloques de formulas `$$...$$` de un texto (ignorando bloques de codigo cercados). */
+/** Extrae bloques de formulas `$$...$$` (y `\[...\]`) de un texto (ignorando bloques de codigo cercados). */
 export function extractMathBlocks(raw: string): string[] {
-  if (!raw || !raw.includes('$$')) return []
-  const withoutCode = raw.replace(/```[\s\S]*?```/g, '\n')
+  if (!raw) return []
+  const normalized = normalizeLatexDelimiters(raw)
+  if (!normalized.includes('$$')) return []
+  const withoutCode = normalized.replace(/```[\s\S]*?```/g, '\n')
   const blocks: string[] = []
   const seen = new Set<string>()
   const regex = /\$\$([\s\S]*?)\$\$/g

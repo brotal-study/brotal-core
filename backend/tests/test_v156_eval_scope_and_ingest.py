@@ -567,7 +567,9 @@ def test_bug3_r_language_detection_schema_ingest_and_regeneration(client: TestCl
             ),
         )
     ]
-    assert detect_engine_type("INF2121", "Estadística Computacional con R", r_chunks) == ("code_lab", "r")
+    # Ramo de programacion en R puro -> code_lab + r (INF2121 Estadistica Computacional ahora entra a math_lab + r)
+    assert detect_engine_type("RPROG101", "Programación Aplicada en R", r_chunks) == ("code_lab", "r")
+    assert detect_engine_type("INF2121", "Estadística Computacional con R", r_chunks) == ("math_lab", "r")
 
     # Validacion Pydantic de EvalPrompt con language='r' y alias 'rlang'
     p_r = EvalPrompt.model_validate(
@@ -592,7 +594,7 @@ def test_bug3_r_language_detection_schema_ingest_and_regeneration(client: TestCl
     )
     assert p_alias.language == "r"
 
-    # Ingesta completa de INF2121 offline -> engine code_lab, language r, sin codigo Java
+    # Ingesta completa de ramo de programacion R offline -> engine code_lab, language r, sin codigo Java
     r_notes = (
         b"# Vectores, Data Frames y Distribuciones en R\n"
         b"```r\nset.seed(10)\nmuestra <- rnorm(50, mean = 12, sd = 3)\n"
@@ -603,18 +605,18 @@ def test_bug3_r_language_detection_schema_ingest_and_regeneration(client: TestCl
     res = client.post(
         "/api/v1/courses/ingest-local",
         data={
-            "course_code": "INF2121",
-            "title": "Estadística Computacional con R",
+            "course_code": "RPROG101",
+            "title": "Programación Aplicada en R",
             "mode": "replace",
         },
-        files=[("files", ("estadistica_r.md", r_notes, "text/markdown"))],
+        files=[("files", ("programacion_r.md", r_notes, "text/markdown"))],
     )
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["engine_type"] == "code_lab"
     assert body["detected_language"] == "r"
 
-    tree = client.get("/api/v1/courses/INF2121/tree").json()
+    tree = client.get("/api/v1/courses/RPROG101/tree").json()
     all_prompts = [p for n in tree["nodes"] for p in n["eval_prompts"]]
     assert any(p["language"] == "r" for p in all_prompts)
     assert all(p["language"] != "java" for p in all_prompts)
@@ -624,7 +626,7 @@ def test_bug3_r_language_detection_schema_ingest_and_regeneration(client: TestCl
 
     # Regenerar preguntas conserva lenguaje R y produce codigo R alternativo
     first_node = tree["nodes"][0]
-    regen = client.post(f"/api/v1/study/INF2121/{first_node['id']}/regenerate-questions")
+    regen = client.post(f"/api/v1/study/RPROG101/{first_node['id']}/regenerate-questions")
     assert regen.status_code == 200
     regen_prompts = regen.json()["eval_prompts"]
     assert all(p["language"] == "r" for p in regen_prompts)

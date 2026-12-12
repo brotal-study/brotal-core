@@ -57,6 +57,51 @@ function asString(v: unknown): string {
   return typeof v === 'string' ? v.trim() : ''
 }
 
+const JUNK_MATH_UNITS = new Set([
+  'null',
+  'none',
+  'n/a',
+  'na',
+  'adimensional',
+  'dimensionless',
+  'unidades',
+  'unidad',
+  'unit',
+  'units',
+  'z',
+  'z-score',
+  'z score',
+  'puntaje z',
+  'probabilidad',
+  'probability',
+  'sin unidad',
+  'sin unidades',
+  'ninguna',
+  'ninguno',
+  'proporcion',
+  'proporción',
+  'ratio',
+  'razon',
+  'razón',
+  'valor',
+  'numero',
+  'número',
+  '-',
+  '—',
+])
+
+function sanitizeMathUnit(v: unknown): string {
+  const cleaned = asString(v)
+  if (!cleaned) return ''
+  const norm = cleaned
+    .replace(/^[()[\]{}"']+|[()[\]{}"']+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+  if (!norm || JUNK_MATH_UNITS.has(norm)) return ''
+  return cleaned
+}
+
 function asStringArray(v: unknown): string[] {
   if (!Array.isArray(v)) return []
   return v
@@ -153,7 +198,7 @@ function NumericSolveExercise({
   onChange: (nextValue: string) => void
 }) {
   const data = asRecord(prompt.interaction_data)
-  const unit = asString(data.unit)
+  const unit = sanitizeMathUnit(data.unit)
   const requiresSteps = Boolean(data.requires_steps ?? true)
 
   const [finalAnswer, setFinalAnswer] = useState('')

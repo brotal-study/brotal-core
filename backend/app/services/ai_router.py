@@ -29,7 +29,11 @@ from app.config import (
 )
 from app.services.evaluator import evaluate_rubric
 from app.services.math_verifier import (
+    normalize_eval_prompt_latex,
+    normalize_latex_delimiters,
     parse_numeric_expression,
+    safe_math_tolerances,
+    sanitize_math_unit,
     verify_math_error_answer,
     verify_numeric_answer,
 )
@@ -486,6 +490,27 @@ def normalize_language_interaction_data(
     return raw if raw else None
 
 
+_CODE_IN_STEP_DERIVATION_RE = re.compile(
+    r"(?:"
+    r"<-"
+    r"|%>%"
+    r"|\b(?:pbinom|dbinom|qbinom|rbinom|dpois|ppois|qpois|rpois|pexp|dexp|qexp|rexp|rnorm|dnorm|pnorm|qnorm|runif|punif|dunif|data\.frame|ggplot|tibble|read\.csv|set\.seed|library|t\.test|chisq\.test|shapiro\.test|cor\.test)\s*\("
+    r"|\bdef\s+[a-zA-Z_]\w*\s*\("
+    r"|\bSELECT\s+.+\bFROM\b"
+    r"|(?:^|\s)SELECT\s+"
+    r"|\b(?:import\s+\w+|from\s+\w+\s+import|console\.log|System\.out|public\s+class)\b"
+    r")"
+)
+
+
+def looks_like_code_in_step_derivation(expected_latex: str) -> bool:
+    """Detecta si `expected_latex` en `step_derivation` es codigo de programacion (R/Python/SQL) en vez de LaTeX."""
+    raw = (expected_latex or "").strip()
+    if not raw:
+        return False
+    return bool(_CODE_IN_STEP_DERIVATION_RE.search(raw))
+
+
 def normalize_math_interaction_data(
     challenge_type: str,
     raw_interaction_data: Any,
@@ -504,19 +529,11 @@ def normalize_math_interaction_data(
         elif isinstance(raw_exp, str) and raw_exp.strip():
             expected_val = parse_numeric_expression(raw_exp)
 
-        try:
-            tol_rel = float(raw.get("tolerance_rel", 0.02))
-            if tol_rel < 0 or tol_rel > 0.5:
-                tol_rel = 0.02
-        except (TypeError, ValueError):
-            tol_rel = 0.02
-
-        try:
-            tol_abs = float(raw.get("tolerance_abs", 1e-4))
-            if tol_abs < 0:
-                tol_abs = 1e-4
-        except (TypeError, ValueError):
-            tol_abs = 1e-4
+        tol_rel, tol_abs = safe_math_tolerances(
+            raw.get("tolerance_rel"),
+            raw.get("tolerance_abs"),
+            cap_rel_max=0.5,
+        )
 
         out_num: dict[str, Any] = {
             "tolerance_rel": tol_rel,
@@ -525,7 +542,7 @@ def normalize_math_interaction_data(
         }
         if expected_val is not None:
             out_num["expected_value"] = expected_val
-        unit = str(raw.get("unit") or "").strip()
+        unit = sanitize_math_unit(raw.get("unit"))
         if unit:
             out_num["unit"] = unit
         return out_num
@@ -549,7 +566,9 @@ def normalize_math_interaction_data(
             if isinstance(raw_steps, list)
             else []
         )
+        used_fallback_steps = False
         if len(steps) < 2:
+            used_fallback_steps = True
             steps = [
                 f"Paso 1: Plantea la expresión base de {node_title or 'el problema'} con los datos dados.",
                 "Paso 2: Aplica la operación inversa incorrectamente al despejar el término principal.",
@@ -557,7 +576,9 @@ def normalize_math_interaction_data(
             ]
         raw_err_idx = raw.get("error_step_index")
         error_step_index: int | None
-        if raw_err_idx is None or isinstance(raw_err_idx, bool):
+        if used_fallback_steps:
+            error_step_index = 1
+        elif raw_err_idx is None or isinstance(raw_err_idx, bool):
             error_step_index = None
         else:
             try:
@@ -689,14 +710,14 @@ def sanitize_translate_question(question: str, *, idx: int = 0) -> str:
 
 
 def finalize_eval_prompts(prompts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Limpia numeracion en `question`, guarda `translate` y deduplica por id y por texto normalizado."""
+    """Limpia numeracion en `question`, normaliza delimitadores LaTeX, guarda `translate` y deduplica por id y texto."""
     out: list[dict[str, Any]] = []
     seen_text: set[str] = set()
     seen_ids: set[str] = set()
     for i, p in enumerate(prompts):
         if not isinstance(p, dict):
             continue
-        item = dict(p)
+        item = normalize_eval_prompt_latex(p)
         item["question"] = strip_question_numbering(str(item.get("question") or ""))
         if str(item.get("challenge_type") or "").lower() == "translate":
             item["question"] = sanitize_translate_question(item["question"], idx=i)
@@ -747,21 +768,248 @@ class AiCompletion:
     model: str
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+# Comandos LaTeX con barra simple que colisionan con escapes JSON validos (\b, \f, \n, \r, \t)
+_AMBIGUOUS_LATEX_ESCAPES_RE = re.compile(
+    r"^(?:"
+    r"(?:bar|beta|binom|begin|boxed|boldsymbol|bf|big|bigg|bmod|bullet|bot)(?![a-zA-Z])"
+    r"|(?:frac|forall|flat|fbox)(?![a-zA-Z])"
+    r"|text(?=\s*\{)|(?:textbf|textit|textrm|texttt|textsf|theta|times|tau|to|tilde|tfrac|tan|tanh|top|triangle|therefore)(?![a-zA-Z])"
+    r"|(?:rho|right|rightarrow|rangle|rceil|rfloor)(?![a-zA-Z])"
+    r"|(?:neq|nabla|nu|notin)(?![a-zA-Z])|not(?=[=<>\\])"
+    r")"
+)
+
+_CONTROL_CHAR_LATEX_RE = re.compile(
+    r"\x08(?=(?:ar|eta|inom|egin|oxed|oldsymbol|f|ig|igg|mod|ullet|ot)(?![a-zA-Z]))"
+    r"|\x0c(?=(?:rac|orall|lat|box)(?![a-zA-Z]))"
+    r"|\x09(?=(?:ext(?=\s*\{)|(?:extbf|extit|extrm|exttt|extsf|heta|imes|au|o|ilde|frac|an|anh|op|riangle|herefore)(?![a-zA-Z])))"
+    r"|\x0d(?=(?:ho|ight|ightarrow|angle|ceil|floor)(?![a-zA-Z]))"
+)
+_CONTROL_NEWLINE_LATEX_RE = re.compile(r"\x0a(?=(?:eq|abla|u|otin)(?![a-zA-Z]))")
+_CONTROL_CHAR_REPLACEMENT = {
+    "\x08": r"\b",
+    "\x0c": r"\f",
+    "\x09": r"\t",
+    "\x0d": r"\r",
+    "\x0a": r"\n",
+}
+_CODE_PROTECT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+_MATH_RECOVERY_SEGMENT_RE = re.compile(
+    r"(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([^\n]*?\\\)"
+    r"|(?<!\\)\$(?:\\.|[^$\\]|(?:\n(?=(?:eq|abla|u|otin)(?![a-zA-Z]))))+?(?<!\\)\$)"
+)
+
+
+def _repair_json_latex_escapes(raw_json: str) -> str:
+    """Repara backslashes LaTeX sueltos y comandos ambiguos dentro de strings JSON antes de `json.loads`."""
+    if "\\" not in raw_json:
+        return raw_json
+
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(raw_json)
+
+    while i < n:
+        ch = raw_json[i]
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = False
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+
+        # Dentro de string JSON y encontramos '\'
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+
+        nxt = raw_json[i + 1]
+        if nxt == "\\":
+            # Backslash ya escapado correctamente en JSON (ej. \\bar, \\frac, \\n): preservar intacto
+            out.append("\\\\")
+            i += 2
+            continue
+        if nxt in ('"', "/"):
+            out.append(raw_json[i : i + 2])
+            i += 2
+            continue
+        if nxt == "u":
+            hex_part = raw_json[i + 2 : i + 6]
+            if len(hex_part) == 4 and all(c in _HEX_CHARS for c in hex_part):
+                out.append(raw_json[i : i + 6])
+                i += 6
+                continue
+            # Secuencia tipo \underline / \uparrow invalida en JSON -> duplicar barra
+            out.append("\\\\")
+            i += 1
+            continue
+        if nxt in ("b", "f", "n", "r", "t"):
+            if _AMBIGUOUS_LATEX_ESCAPES_RE.match(raw_json[i + 1 : i + 20]):
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append(raw_json[i : i + 2])
+            i += 2
+            continue
+
+        # Cualquier otra secuencia (\sum, \sigma, \sqrt, \mu, \alpha, \left, \(, \[, \%, etc.) es invalida en JSON
+        out.append("\\\\")
+        i += 1
+
+    return "".join(out)
+
+
+def _recover_control_chars_in_math_text(text: str, *, bare_latex: bool = False) -> str:
+    """Defensa en profundidad: recupera restos \\x08ar, \\x0crac, \\x09ext, \\x0dho dentro de segmentos matematicos."""
+    if not text or not any(ctrl in text for ctrl in ("\x08", "\x0c", "\x09", "\x0d", "\x0a")):
+        return text
+
+    def _fix_segment(seg: str, *, include_newline: bool) -> str:
+        fixed = _CONTROL_CHAR_LATEX_RE.sub(lambda m: _CONTROL_CHAR_REPLACEMENT[m.group(0)], seg)
+        if include_newline:
+            fixed = _CONTROL_NEWLINE_LATEX_RE.sub(r"\n", fixed)
+        return fixed
+
+    if bare_latex:
+        return _fix_segment(text, include_newline=True)
+
+    code_parts = _CODE_PROTECT_RE.split(text)
+    out_parts: list[str] = []
+    for c_idx, c_part in enumerate(code_parts):
+        if c_idx % 2 == 1:
+            out_parts.append(c_part)
+            continue
+        math_parts = _MATH_RECOVERY_SEGMENT_RE.split(c_part)
+        rebuilt: list[str] = []
+        for m_idx, m_part in enumerate(math_parts):
+            if m_idx % 2 == 1:
+                is_inline = not m_part.startswith(("$$", r"\["))
+                rebuilt.append(_fix_segment(m_part, include_newline=is_inline))
+            else:
+                rebuilt.append(m_part)
+        out_parts.append("".join(rebuilt))
+    return "".join(out_parts)
+
+
+def _recover_corrupted_latex_in_obj(obj: Any, *, parent_key: str | None = None) -> Any:
+    """Recorre recursivamente el objeto JSON decodificado recuperando caracteres de control en LaTeX."""
+    if isinstance(obj, str):
+        return _recover_control_chars_in_math_text(
+            obj,
+            bare_latex=parent_key in ("expected_latex", "correction_latex"),
+        )
+    if isinstance(obj, list):
+        return [_recover_corrupted_latex_in_obj(el, parent_key=parent_key) for el in obj]
+    if isinstance(obj, dict):
+        return {k: _recover_corrupted_latex_in_obj(v, parent_key=str(k)) for k, v in obj.items()}
+    return obj
+
+
+def _extract_balanced_json_object(text: str) -> str | None:
+    """Extrae el primer objeto JSON `{...}` balanceado respetando strings y escapes (sin cortar por ``` internos)."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+        i += 1
+    return None
+
+
+def _extract_json_candidates(raw: str) -> list[str]:
+    """Genera candidatos ordenados del objeto JSON externo sin truncar por bloques ``` internos del string."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return []
+
+    candidates: list[str] = []
+
+    def _add(cand: str | None) -> None:
+        if cand:
+            s = cand.strip()
+            if s and s not in candidates:
+                candidates.append(s)
+
+    # 1. Fence externo anclado de inicio a fin (soporta bloques ```r internos sin cortar prematuramente)
+    outer_fence = re.match(r"^```(?:json)?\s*(\{[\s\S]*\})\s*```$", cleaned, flags=re.IGNORECASE)
+    if outer_fence:
+        _add(outer_fence.group(1))
+
+    # 2. Fence codicioso (para respuestas con prosa antes/despues del bloque ```json ... ```)
+    greedy_fence = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", cleaned, flags=re.IGNORECASE)
+    if greedy_fence:
+        _add(greedy_fence.group(1))
+
+    # 3. Objeto balanceado desde el primer '{' respetando comillas JSON
+    _add(_extract_balanced_json_object(cleaned))
+
+    # 4. Contenedor desde primer '{' hasta ultimo '}'
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        _add(cleaned[start : end + 1])
+
+    _add(cleaned)
+    return candidates
+
+
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Extrae el primer objeto JSON valido desde una respuesta LLM (con o sin fences markdown)."""
-    cleaned = raw.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
-    parsed = json.loads(cleaned)
-    if not isinstance(parsed, dict):
-        raise TypeError("Expected a JSON object from AI response")
-    return parsed
+    """Extrae el primer objeto JSON valido desde una respuesta LLM, reparando escapes LaTeX y fences internos."""
+    candidates = _extract_json_candidates(raw)
+    if not candidates:
+        raise json.JSONDecodeError("Empty JSON response", raw or "", 0)
+
+    last_err: Exception | None = None
+    for cand in candidates:
+        repaired = _repair_json_latex_escapes(cand)
+        for attempt in (repaired, cand) if repaired != cand else (cand,):
+            try:
+                parsed = json.loads(attempt)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+                continue
+            if not isinstance(parsed, dict):
+                last_err = TypeError("Expected a JSON object from AI response")
+                continue
+            return _recover_corrupted_latex_in_obj(parsed)
+
+    if last_err is not None:
+        raise last_err
+    raise TypeError("Expected a JSON object from AI response")
 
 
 def _sanitize_error_text(text: str, *secrets: str) -> str:
@@ -1953,14 +2201,19 @@ def evaluate_math_fallback_deterministic(
         q_keys = [f"{qid}::{i}" for i in range(len(r_points))]
 
         if ct == "numeric_solve" and isinstance(idata.get("expected_value"), (int, float)) and not isinstance(idata.get("expected_value"), bool):
+            tol_rel, tol_abs = safe_math_tolerances(
+                idata.get("tolerance_rel"),
+                idata.get("tolerance_abs"),
+                cap_rel_max=None,
+            )
+            unit = sanitize_math_unit(idata.get("unit"))
             verdict = verify_numeric_answer(
                 ans,
                 float(idata["expected_value"]),
-                tolerance_rel=float(idata.get("tolerance_rel", 0.02)),
-                tolerance_abs=float(idata.get("tolerance_abs", 1e-4)),
-                unit=str(idata.get("unit") or "").strip() or None,
+                tolerance_rel=tol_rel,
+                tolerance_abs=tol_abs,
+                unit=unit,
             )
-            unit = str(idata.get("unit") or "").strip()
             unit_suffix = f" {unit}" if unit else ""
             if verdict["is_close"]:
                 covered_points.extend(q_keys)
@@ -2395,12 +2648,17 @@ def evaluate_with_ai(
                 and isinstance(interaction_data.get("expected_value"), (int, float))
                 and not isinstance(interaction_data.get("expected_value"), bool)
             ):
+                tol_rel, tol_abs = safe_math_tolerances(
+                    interaction_data.get("tolerance_rel"),
+                    interaction_data.get("tolerance_abs"),
+                    cap_rel_max=None,
+                )
                 item_spec["deterministic_verification"] = verify_numeric_answer(
                     student_ans,
                     float(interaction_data["expected_value"]),
-                    tolerance_rel=float(interaction_data.get("tolerance_rel", 0.02)),
-                    tolerance_abs=float(interaction_data.get("tolerance_abs", 1e-4)),
-                    unit=str(interaction_data.get("unit") or "").strip() or None,
+                    tolerance_rel=tol_rel,
+                    tolerance_abs=tol_abs,
+                    unit=sanitize_math_unit(interaction_data.get("unit")),
                 )
             elif ct == "math_error" and isinstance(interaction_data.get("steps"), list) and interaction_data.get("steps"):
                 item_spec["deterministic_verification"] = verify_math_error_answer(
@@ -2699,7 +2957,8 @@ evaluate_answers_with_ai = evaluate_with_ai
 
 
 def _strip_bullets(story: str) -> str:
-    lines = story.splitlines()
+    normalized = normalize_latex_delimiters(story or "")
+    lines = normalized.splitlines()
     cleaned_lines: list[str] = []
     in_code_block = False
     in_math_block = False
@@ -2712,10 +2971,16 @@ def _strip_bullets(story: str) -> str:
         if in_code_block:
             cleaned_lines.append(ln.rstrip())
             continue
-        if stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 2:
+        if (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 2) or (
+            stripped.startswith(r"\[") and stripped.endswith(r"\]") and len(stripped) > 4
+        ):
             cleaned_lines.append(ln.rstrip())
             continue
-        if stripped == "$$" or (not in_math_block and stripped.startswith("$$")) or (in_math_block and stripped.endswith("$$")):
+        if (
+            stripped == "$$"
+            or (not in_math_block and stripped.startswith(("$$", r"\[")))
+            or (in_math_block and stripped.endswith(("$$", r"\]")))
+        ):
             in_math_block = not in_math_block
             cleaned_lines.append(ln.rstrip())
             continue
@@ -2919,7 +3184,9 @@ def regenerate_story_with_ai(
                 "- PROHIBIDO escribir una clase teorica larga ni bloques de codigo extensos.\n"
                 "- Indica en prosa directa: (1) el **objetivo practico** del taller/simulacro, (2) el **escenario aplicado** "
                 "que enfrentara el estudiante, y (3) que **conceptos o habilidades previas** integra a ciegas.\n"
-                "- Usa entre 2 y 4 conceptos clave en `**negrita**`. Sin listas con vinetas ni encabezados markdown."
+                "- Usa entre 2 y 4 conceptos clave en `**negrita**`. Sin listas con vinetas ni encabezados markdown.\n"
+                "- PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en texto visible.\n"
+                "- Para matematica usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA pongas comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``."
             )
             practice_user = (
                 f"Ramo: {course_title}\n"
@@ -2972,9 +3239,12 @@ def regenerate_story_with_ai(
         code_lab_story_rule = (
             "\n- MODO `math_lab` ACTIVO (Matematicas / Estadistica / Fisica / Finanzas / Optimizacion): "
             "Explica la intuicion del modelo, incluye al menos 1 formula central en bloque LaTeX `$$...$$` "
-            "(y simbolos inline `$...$`, dejando montos monetarios normales como `$100.000`) e integra 1 "
-            "**Worked Example** (ejemplo numerico o algebraico resuelto paso a paso) definiendo cada variable, "
-            "unidades y la trampa de calculo/signo mas frecuente. NO inventes bloques de codigo de programacion."
+            "(y simbolos inline `$...$`, dejando montos monetarios normales como `$100.000`) e integra "
+            "un ejemplo numérico o algebraico resuelto paso a paso definiendo cada variable, "
+            "unidades y la trampa de calculo/signo mas frecuente. "
+            "USA EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO usar `\\(...\\)` o `\\[...\\]`). "
+            "PROHIBIDO poner comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``. "
+            "NO inventes bloques de codigo de programacion."
         )
     elif is_code_lab:
         code_lab_story_rule = (
@@ -2997,6 +3267,8 @@ def regenerate_story_with_ai(
             "- DESTACADOS VISUALES: Marca entre 3 y 6 conceptos, reglas o palabras clave fundamentales por historia con "
             "`**negrita**` (ej. `**polimorfismo dinamico**`, `**@Override**`, `**pasa por valor**`)."
             f"{code_lab_story_rule}\n"
+            "- PROHIBIDO mencionar terminos internos del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en el texto visible al estudiante.\n"
+            "- Si escribes expresiones matematicas, usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA mezcles comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``.\n"
             "- PROHIBIDO usar listas con vinetas, numeraciones o encabezados markdown: entrega unicamente los parrafos "
             "de prosa (y el bloque cercado si es `code_lab` / `language_studio`, o bloques `$$...$$` si es `math_lab`)."
         )
@@ -3330,12 +3602,20 @@ def regenerate_questions_with_ai(
     elif is_math_lab:
         code_lab_regen_rule = (
             "\n5. MODO `math_lab` ACTIVO (`\"language\": \"text\"`, `\"starter_code\": null` en retos matematicos): "
-            "Mezcla retos cuantitativos variados usando LaTeX limpio (`$...$` / `$$...$$`, manteniendo montos como `$100.000`): "
+            "Mezcla retos cuantitativos variados usando EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`; "
+            "mantiene montos como `$100.000` y NUNCA pongas comandos LaTeX `\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar` dentro de backticks `` `...` ``): "
             "`\"numeric_solve\"`, `\"step_derivation\"`, `\"math_error\"` y `\"concept\"` (discriminacion de modelos/supuestos).\n"
-            "   - CONTRATO DE `interaction_data`:\n"
-            "     * `numeric_solve`: `{\"expected_value\": <numero float/int exacto>, \"tolerance_rel\": 0.02, \"tolerance_abs\": 0.0001, \"unit\": \"...\" (opcional), \"requires_steps\": true}`.\n"
-            "     * `step_derivation`: `{\"expected_latex\": \"expresion o ecuacion esperada\", \"variables\": [\"x\", ...]}`.\n"
-            "     * `math_error`: `{\"steps\": [\"Paso 1: ...\", \"Paso 2: ...\", \"Paso 3: ...\"], \"error_step_index\": <indice 0-based o null>, \"correction_latex\": \"...\", \"allow_no_error\": true}`.\n"
+            "   - CUOTAS MINIMAS OBLIGATORIAS EN `math_lab`:\n"
+            "     * En `theory`: AL MENOS 1 reto estructurado (`numeric_solve`, `step_derivation` o `math_error`).\n"
+            "     * En `practice` (5-8 preguntas): AL MENOS 3 retos estructurados (>= 50%) combinando `numeric_solve`, `step_derivation` y `math_error`, y MAXIMO 2-3 `concept`.\n"
+            "   - CONTRATO DE `interaction_data` Y REGLAS DE CALIDAD:\n"
+            "     * `numeric_solve`: `{\"expected_value\": <numero float/int exacto>, \"tolerance_rel\": 0.02, \"tolerance_abs\": 0.0001, \"unit\": \"...\" (SOLO si el enunciado especifica una unidad fisica/monetaria; usar null/omitir si es adimensional como probabilidad o z-score), \"requires_steps\": true}`. "
+            "OBLIGATORIO usar DATOS NUMERICOS NUEVOS (NUNCA copiar los mismos numeros del ejemplo resuelto en `story_script`).\n"
+            "     * `step_derivation`: `{\"expected_latex\": \"expresion o ecuacion matematica pura en LaTeX\", \"variables\": [\"x\", ...]}`. "
+            "PROHIBIDO usar `step_derivation` para pedir comandos de programacion de 1 linea (R/Python/SQL como `p <- p[p > 0]` o `pbinom(...)`) y PROHIBIDO mezclar codigo con comandos LaTeX (`-sum(p * \\log_2(p))`) en `expected_latex`/`correction_latex`.\n"
+            "     * `math_error`: `{\"steps\": [\"Paso 1: <expresion o calculo concreto>\", \"Paso 2: ...\", \"Paso 3: ...\"], \"error_step_index\": <indice 0-based (0=Paso 1, 1=Paso 2...) o null>, \"correction_latex\": \"...\", \"allow_no_error\": true}`. "
+            "Cada paso DEBE contener expresiones o calculos concretos (NUNCA etiquetas vagas de 2 palabras como 'Paso 1: Funcion acumulada'); PROHIBIDO spoilear el error en `question`; verifica que `error_step_index` (0-based) apunte exactamente al paso defectuoso; NUNCA inventes falsedades sobre funciones reales (ej. `var(x)` en R ya divide por `n-1`, no por `n`).\n"
+            "   - PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en texto visible.\n"
             "   - PROHIBIDO inventar retos de codigo si `story_script` no contiene bloques de codigo reales.\n"
         )
     elif is_code_lab:
@@ -3614,6 +3894,13 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx,
             )
+            if (
+                ct == "step_derivation"
+                and isinstance(interaction_data, dict)
+                and looks_like_code_in_step_derivation(str(interaction_data.get("expected_latex") or ""))
+            ):
+                ct = "concept"
+                interaction_data = None
             if ct == "dictation" and isinstance(interaction_data, dict):
                 clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
 
@@ -3845,6 +4132,13 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx + 1,
             )
+            if (
+                ct == "step_derivation"
+                and isinstance(interaction_data, dict)
+                and looks_like_code_in_step_derivation(str(interaction_data.get("expected_latex") or ""))
+            ):
+                ct = "concept"
+                interaction_data = None
             if ct == "dictation" and isinstance(interaction_data, dict):
                 clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
             updated_fallback.append(

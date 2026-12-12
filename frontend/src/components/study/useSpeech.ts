@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { preprocessMathMarkdown } from '../common/MathText'
+import { normalizeLatexDelimiters, preprocessMathMarkdown } from '../common/MathText'
 
 export interface StoryWord {
   globalWordIndex: number
@@ -7,6 +7,7 @@ export interface StoryWord {
   wordInSentenceIndex: number
   text: string
   inlineCode?: boolean
+  codeGroupId?: number
   inlineMath?: boolean
   highlighted?: boolean
 }
@@ -116,9 +117,10 @@ function splitSentencesRespectingMath(paragraph: string): string[] {
 }
 
 function splitInlineMathSegments(segment: string): { kind: 'text' | 'math'; value: string }[] {
+  const normalized = normalizeLatexDelimiters(segment)
   const out: { kind: 'text' | 'math'; value: string }[] = []
   let i = 0
-  const n = segment.length
+  const n = normalized.length
   let buf = ''
 
   const flushText = () => {
@@ -129,28 +131,28 @@ function splitInlineMathSegments(segment: string): { kind: 'text' | 'math'; valu
   }
 
   while (i < n) {
-    if (segment[i] === '\\' && i + 1 < n && segment[i + 1] === '$') {
+    if (normalized[i] === '\\' && i + 1 < n && normalized[i + 1] === '$') {
       buf += '\\$'
       i += 2
       continue
     }
-    if (segment[i] === '$' && segment[i + 1] !== '$') {
+    if (normalized[i] === '$' && normalized[i + 1] !== '$') {
       let end = -1
       let j = i + 1
       while (j < n) {
-        if (segment[j] === '\\' && j + 1 < n) {
+        if (normalized[j] === '\\' && j + 1 < n) {
           j += 2
           continue
         }
-        if (segment[j] === '\n') break
-        if (segment[j] === '$' && segment[j + 1] !== '$') {
+        if (normalized[j] === '\n') break
+        if (normalized[j] === '$' && normalized[j + 1] !== '$') {
           end = j
           break
         }
         j += 1
       }
       if (end !== -1) {
-        const latex = segment.slice(i + 1, end).trim()
+        const latex = normalized.slice(i + 1, end).trim()
         if (latex.length > 0) {
           flushText()
           out.push({ kind: 'math', value: latex })
@@ -159,7 +161,7 @@ function splitInlineMathSegments(segment: string): { kind: 'text' | 'math'; valu
         }
       }
     }
-    buf += segment[i]
+    buf += normalized[i]
     i += 1
   }
   flushText()
@@ -175,6 +177,7 @@ function tokenizeSentenceWords(
   const words: StoryWord[] = []
   let globalWordIndex = startGlobalWordIndex
   let wordInSentenceIndex = 0
+  let nextCodeGroupId = 1
   const currencySafe = preprocessMathMarkdown(sText)
 
   // Separar segmentos con **negrita**, `codigo` y formulas atomicas $...$ sin mostrar marcadores crudos
@@ -191,6 +194,7 @@ function tokenizeSentenceWords(
         const hasInnerBold = rawInner.includes('**')
         const cleanSeg = rawInner.replace(/\*\*/g, '').replace(/`/g, '').replace(/\\\$/g, '$').trim()
         const tokens = cleanSeg.split(/\s+/).filter(Boolean)
+        const codeGroupId = nextCodeGroupId++
         for (const wText of tokens) {
           const wItem: StoryWord = {
             globalWordIndex,
@@ -198,6 +202,7 @@ function tokenizeSentenceWords(
             wordInSentenceIndex,
             text: wText,
             inlineCode: true,
+            codeGroupId,
             highlighted: isBoldOuter || hasInnerBold,
           }
           globalWordIndex += 1
@@ -334,12 +339,13 @@ export function splitStoryParagraphSentences(rawText: string): {
   }
 
   const addProseChunk = (proseChunk: string) => {
+    const normalizedChunk = normalizeLatexDelimiters(proseChunk)
     const displayMathRe = /\$\$([\s\S]*?)\$\$/g
     let lastMathIdx = 0
     let mMatch: RegExpExecArray | null
-    while ((mMatch = displayMathRe.exec(proseChunk)) !== null) {
+    while ((mMatch = displayMathRe.exec(normalizedChunk)) !== null) {
       if (mMatch.index > lastMathIdx) {
-        addProseWithoutDisplayMath(proseChunk.slice(lastMathIdx, mMatch.index))
+        addProseWithoutDisplayMath(normalizedChunk.slice(lastMathIdx, mMatch.index))
       }
       const latex = (mMatch[1] || '').trim()
       if (latex.length > 0) {
@@ -347,8 +353,8 @@ export function splitStoryParagraphSentences(rawText: string): {
       }
       lastMathIdx = mMatch.index + mMatch[0].length
     }
-    if (lastMathIdx < proseChunk.length) {
-      addProseWithoutDisplayMath(proseChunk.slice(lastMathIdx))
+    if (lastMathIdx < normalizedChunk.length) {
+      addProseWithoutDisplayMath(normalizedChunk.slice(lastMathIdx))
     }
   }
 

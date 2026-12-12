@@ -10,13 +10,26 @@ from fastapi.testclient import TestClient
 
 from app.schemas.pack import CoursePack, EvalPrompt
 from app.services import ai_router
-from app.services.ai_router import AiCompletion, AiProviderError, _strip_bullets
+from app.services.ai_router import (
+    AiCompletion,
+    AiProviderError,
+    _strip_bullets,
+    extract_json_object,
+    normalize_math_interaction_data,
+)
 from app.services.ingest import (
     ExtractedChunk,
+    _audit_and_guard_node_scope,
+    _build_fallback_story,
+    _deduplicate_node_titles,
+    _math_lab_architect_rules,
+    _normalize_prompt_item,
     _strip_bullet_lists,
+    _truncate_clean,
     detect_engine_type,
 )
 from app.services.math_verifier import (
+    normalize_latex_delimiters,
     parse_numeric_expression,
     preprocess_math_markdown,
     verify_math_error_answer,
@@ -150,7 +163,8 @@ def test_detect_engine_type_quantitative_courses_and_inf2121_precedence() -> Non
     ]
     assert detect_engine_type("INF3136", "Optimización", opt_chunks) == ("math_lab", "text")
 
-    # Regla de precedencia hibrida: INF2121 con codigo R fuerte sigue siendo ("code_lab", "r")
+    # Regla de precedencia cuantitativa (v1.6.0-polish):
+    # INF2121 ("Estadística Computacional con R") entra a ("math_lab", "r") preservando el lenguaje auxiliar R
     r_strong_chunks = [
         ExtractedChunk(
             "01_r.md",
@@ -166,7 +180,29 @@ def test_detect_engine_type_quantitative_courses_and_inf2121_precedence() -> Non
             ),
         )
     ]
-    assert detect_engine_type("INF2121", "Estadística Computacional con R", r_strong_chunks) == ("code_lab", "r")
+    assert detect_engine_type("INF2121", "Estadística Computacional con R", r_strong_chunks) == ("math_lab", "r")
+
+    # Ramo de programación en R puro sigue entrando a ("code_lab", "r")
+    assert detect_engine_type("RPROG101", "Programación Aplicada en R", r_strong_chunks) == ("code_lab", "r")
+
+    # Ramos CS/programación con Python o Java siguen entrando a ("code_lab", lang)
+    py_chunks = [
+        ExtractedChunk(
+            "01_ia.md",
+            "Búsqueda Heurística en Python",
+            "```python\ndef a_star(grafo, inicio, meta):\n    abiertos = [inicio]\n    return abiertos\n```",
+        )
+    ]
+    assert detect_engine_type("INF3233", "Inteligencia Artificial", py_chunks) == ("code_lab", "python")
+
+    java_chunks = [
+        ExtractedChunk(
+            "01_poo.md",
+            "Herencia y Polimorfismo en Java",
+            "```java\npublic class Servicio extends Base {\n    @Override\n    public void ejecutar() { System.out.println(\"ok\"); }\n}\n```",
+        )
+    ]
+    assert detect_engine_type("INF2236", "Programación Orientada a Objetos", java_chunks) == ("code_lab", "java")
 
     # Prosa normal con verbo "van" NO debe activar falsamente math_lab
     net_chunks = [
@@ -613,4 +649,442 @@ def test_math_lab_priority_over_code_lab_in_hybrid_nodes_and_regen_and_exam_rout
         hours_per_day=2.0,
     )
     assert route_data["days"][0]["steps"][0]["estimated_minutes"] == 20
+
+
+# ---------------------------------------------------------------------------
+# 5. Pase de pulido v1.6.0-polish (Bloques 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_v160_polish_extract_json_object_repairs_latex_escapes_and_embedded_r_fences() -> None:
+    # Simula respuesta LLM envuelta en ```json ... ``` que contiene bloques ```r internos
+    # y comandos LaTeX con barra simple (ambos colisionando con escapes JSON y no-JSON).
+    raw_llm = (
+        "Aquí tienes el nodo solicitado:\n"
+        "```json\n"
+        "{\n"
+        '  "story_script": "En R calculamos:\\n```r\\nx <- rnorm(50)\\nmean(x)\\n```\\n'
+        'La media es $\\bar{x}$, la pendiente $\\beta_1$, la fracción $\\frac{a}{b}$, '
+        'el texto $\\text{IQR}$, la suma $\\sum_{i=1}^n x_i$, desviación $\\sigma$, '
+        'raíz $\\sqrt{n}$, media $\\mu$, nivel $\\alpha$, paréntesis $\\left(x\\right)$, '
+        'inline \\(x + 1\\), display \\[z = \\frac{x - \\mu}{\\sigma}\\], '
+        'límite $n \\to \\infty$, correlación $\\rho$, tasa $\\tau$, ángulo $\\theta$, '
+        'producto $a \\times b$, cuantificador $\\forall x$, combinatoria $\\binom{n}{k}$, '
+        'desigualdad $x \\neq 0$, gradiente $\\nabla f$, grados $\\nu$, 5\\% y acento \\u00e1.",\n'
+        '  "ok": true\n'
+        "}\n"
+        "```\n"
+    )
+    parsed = extract_json_object(raw_llm)
+    assert parsed["ok"] is True
+    story = parsed["story_script"]
+    assert "```r\nx <- rnorm(50)\nmean(x)\n```" in story
+    assert r"\bar{x}" in story
+    assert "\x08ar" not in story
+    assert r"\beta_1" in story
+    assert "\x08eta" not in story
+    assert r"\frac{a}{b}" in story
+    assert "\x0crac" not in story
+    assert r"\text{IQR}" in story
+    assert "\x09ext" not in story
+    assert r"\sum_{i=1}^n" in story
+    assert r"\sigma" in story
+    assert r"\sqrt{n}" in story
+    assert r"\mu" in story
+    assert r"\alpha" in story
+    assert r"\left(x\right)" in story
+    assert r"\(x + 1\)" in story
+    assert r"\[z = \frac{x - \mu}{\sigma}\]" in story
+    assert r"\to \infty" in story
+    assert r"\rho" in story
+    assert r"\tau" in story
+    assert r"\theta" in story
+    assert r"\times" in story
+    assert r"\forall" in story
+    assert r"\binom{n}{k}" in story
+    assert r"\neq" in story
+    assert r"\nabla" in story
+    assert r"\nu" in story
+    assert r"5\%" in story
+    assert "á" in story
+    # Preservar saltos de linea reales sin romper prosa
+    assert "\nLa media es" in story
+
+    # JSON ya correctamente escapado (doble barra \\bar) NO se debe sobre-escapar
+    already_valid = json.dumps({"story_script": r"Media $\bar{x}$ y $\frac{1}{2}$" + "\nSiguiente linea"})
+    parsed_valid = extract_json_object(already_valid)
+    assert parsed_valid["story_script"] == r"Media $\bar{x}$ y $\frac{1}{2}$" + "\nSiguiente linea"
+
+    # Defensa en profundidad: recuperar restos de caracteres de control dentro de $...$ / $$...$$
+    corrupted = json.dumps(
+        {
+            "story_script": "Formula $\x08ar{x} + \x08eta + \x0crac{1}{2} + \x09ext{IQR} + \x09imes + \x0dho$",
+        }
+    )
+    recovered = extract_json_object(corrupted)["story_script"]
+    assert r"\bar{x}" in recovered
+    assert r"\beta" in recovered
+    assert r"\frac{1}{2}" in recovered
+    assert r"\text{IQR}" in recovered
+    assert r"\times" in recovered
+    assert r"\rho" in recovered
+
+
+def test_v160_polish_normalize_latex_delimiters_in_markdown_and_tts() -> None:
+    raw = (
+        "La media muestral es \\( \\bar{x} = \\frac{1}{n}\\sum x_i \\) y su estandarización:\n\n"
+        "\\[\n"
+        "z = \\frac{x - \\mu}{\\sigma}\n"
+        "\\]\n\n"
+        "En código inline `\\(no_tocar\\)` y bloque cercado:\n"
+        "```r\n"
+        "# Comentario \\(tampoco_tocar\\) y \\[no_convertir\\]\n"
+        "x <- c(1, 2, 3)\n"
+        "```\n"
+        "Inviertes $100.000 hoy y recibes $120.000."
+    )
+    normalized = normalize_latex_delimiters(raw)
+    assert r"$\bar{x} = \frac{1}{n}\sum x_i$" in normalized
+    assert "$$\nz = \\frac{x - \\mu}{\\sigma}\n$$" in normalized
+    assert r"`\(no_tocar\)`" in normalized
+    assert r"# Comentario \(tampoco_tocar\) y \[no_convertir\]" in normalized
+
+    # preprocess_math_markdown normaliza incluso cuando el texto original no contiene '$'
+    only_parens = r"Calcula \(P(X \le 2)\) y \[E[X] = np\] con precisión."
+    guarded = preprocess_math_markdown(only_parens)
+    assert r"$P(X \le 2)$" in guarded
+    assert r"$$E[X] = np$$" in guarded
+
+    # _prepare_expression acepta envoltorios \(...\) y \[...\]
+    assert parse_numeric_expression(r"\( \frac{3}{4} \)") == pytest.approx(0.75)
+    assert parse_numeric_expression(r"\[ 2.5 \]") == pytest.approx(2.5)
+
+    # TTS nunca debe leer \(, \[, ni comandos LaTeX crudos de formulas reales (mientras si narra codigo inline valido)
+    tts_story = (
+        "La media muestral es \\( \\bar{x} = \\frac{1}{n}\\sum x_i \\) usando `mean(x)` en R:\n\n"
+        "\\[\n"
+        "z = \\frac{x - \\mu}{\\sigma}\n"
+        "\\]\n\n"
+        "Inviertes $100.000 hoy y recibes $120.000."
+    )
+    spoken = strip_code_blocks_and_markdown_for_tts(tts_story)
+    assert r"\(" not in spoken
+    assert r"\[" not in spoken
+    assert r"\bar" not in spoken
+    assert r"\frac" not in spoken
+    assert r"\sigma" not in spoken
+    assert "mean(x)" in spoken
+    assert "Inviertes $100.000 hoy y recibes $120.000." in spoken
+
+    # _strip_bullets / _strip_bullet_lists protegen \[...\] y normalizan delimitadores
+    with_bracket_block = "- Intro.\n\n\\[\n-a + b = c\n\\]\n\nFormula \\(x^2\\)."
+    for fn in (_strip_bullets, _strip_bullet_lists):
+        out = fn(with_bracket_block)
+        assert "-a + b = c" in out
+        assert "$x^2$" in out
+        assert r"\(" not in out
+
+
+def test_v160_polish_math_lab_scope_guard_title_dedupe_and_truncate_clean() -> None:
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "B1_T1",
+            "parent_ids": [],
+            "branch": "theory",
+            "block": "Bloque 1 · Estadística Descriptiva",
+            "title": "Medidas de Tendencia Central y Dispersión",
+            "summary": "Media, mediana y varianza muestral.",
+            "story_script": "Calculamos **media muestral** y **varianza** $s^2 = \\frac{1}{n-1}\\sum (x_i - \\bar{x})^2$.",
+            "eval_prompts": [
+                {
+                    "id": "q1",
+                    "question": "Calcula la media y varianza de (2, 4, 6).",
+                    "rubric_points": ["Calcula media = 4", "Calcula varianza = 4"],
+                    "challenge_type": "numeric_solve",
+                    "language": "text",
+                    "interaction_data": {"expected_value": 4.0, "tolerance_rel": 0.02, "tolerance_abs": 1e-4},
+                }
+            ],
+        },
+        {
+            "id": "B1_T2",
+            "parent_ids": ["B1_T1"],
+            "branch": "theory",
+            "block": "Bloque 1 · Estadística Descriptiva",
+            "title": "Detección de Outliers con Tukey e IQR",
+            "summary": "Regla de Tukey usando cuartiles y rango intercuartílico.",
+            "story_script": "La **regla de Tukey** usa el **IQR** ($Q_3 - Q_1$) y límites $Q_3 + 1.5 \\cdot IQR$ para detectar outliers.",
+            "eval_prompts": [],
+        },
+        {
+            "id": "B1_P1",
+            "parent_ids": ["B1_T1", "B1_T2"],
+            "branch": "practice",
+            "block": "Bloque 1 · Práctica",
+            "title": "Taller Integrador: Auditoría de Telemetría",
+            "summary": "Integración del bloque 1.",
+            "story_script": "Briefing del taller bloque 1.",
+            "eval_prompts": [
+                {
+                    "id": "q1",
+                    "question": "Aplica la regla de Tukey usando el IQR para identificar valores atípicos.",
+                    "rubric_points": ["Calcula Q3 - Q1", "Usa 1.5 * IQR"],
+                    "challenge_type": "concept",
+                    "language": "text",
+                },
+                {
+                    "id": "q2",
+                    "question": "Estandariza la telemetría aplicando Z-score y normalización Min-Max.",
+                    "rubric_points": ["Aplica Z-score", "Aplica Min-Max"],
+                    "challenge_type": "concept",
+                    "language": "text",
+                },
+            ],
+        },
+        {
+            "id": "B2_T1",
+            "parent_ids": [],
+            "branch": "theory",
+            "block": "Bloque 2 · Escalamiento",
+            "title": "Escalamiento con Z-score y Min-Max",
+            "summary": "Estandarización Z-score y escalado Min-Max.",
+            "story_script": "El **Z-score** ($z = \\frac{x - \\bar{x}}{s}$) y la **normalización Min-Max** reescalan variables.",
+            "eval_prompts": [],
+        },
+        {
+            "id": "B2_P1",
+            "parent_ids": ["B2_T1"],
+            "branch": "practice",
+            "block": "Bloque 2 · Práctica",
+            "title": "Taller Integrador: Auditoría de Telemetría",
+            "summary": "Integración del bloque 2.",
+            "story_script": "Briefing del taller bloque 2.",
+            "eval_prompts": [
+                {
+                    "id": "q1",
+                    "question": "Calcula el Z-score para x = 15 con media 10 y sd 2.",
+                    "rubric_points": ["Aplica (15-10)/2 = 2.5"],
+                    "challenge_type": "numeric_solve",
+                    "language": "text",
+                    "interaction_data": {"expected_value": 2.5, "tolerance_rel": 0.02, "tolerance_abs": 1e-4},
+                },
+                {
+                    "id": "q2",
+                    "question": "Detecta outliers usando la regla de Tukey y el rango intercuartílico IQR.",
+                    "rubric_points": ["Calcula cercas de Tukey con IQR"],
+                    "challenge_type": "concept",
+                    "language": "text",
+                },
+            ],
+        },
+    ]
+
+    scope_warnings = _audit_and_guard_node_scope(nodes, engine_type="math_lab")
+    assert len(scope_warnings) >= 2
+
+    b1_p1 = next(n for n in nodes if n["id"] == "B1_P1")
+    b2_p1 = next(n for n in nodes if n["id"] == "B2_P1")
+    assert len(b1_p1["eval_prompts"]) >= 1
+    assert all("z-score" not in q["question"].lower() and "min-max" not in q["question"].lower() for q in b1_p1["eval_prompts"])
+    assert len(b2_p1["eval_prompts"]) >= 1
+    assert all("tukey" not in q["question"].lower() and "iqr" not in q["question"].lower() for q in b2_p1["eval_prompts"])
+
+    # Deduplicacion de titulos duplicados entre B1_P1 y B2_P1
+    dedupe_warnings = _deduplicate_node_titles(nodes)
+    assert dedupe_warnings
+    assert b1_p1["title"] != b2_p1["title"]
+    assert "Tendencia Central" in b1_p1["title"] or "Dispersión" in b1_p1["title"]
+    assert "Escalamiento" in b2_p1["title"] or "Z-score" in b2_p1["title"]
+
+    # _truncate_clean corta en limite de palabra y nunca produce "Clasifi"
+    truncated = _truncate_clean("Distribuciones de Probabilidad y Clasificación Avanzada", 40)
+    assert len(truncated) <= 40
+    assert not truncated.endswith("Clasifi")
+    assert truncated == "Distribuciones de Probabilidad"
+
+
+def test_v160_polish_tolerances_unit_cleanup_pct_edge_cases_and_step_derivation_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. tolerance_rel=0.0 y tolerance_abs=0.0 (y None) -> defaults seguros (0.02, 1e-4)
+    norm_zero = normalize_math_interaction_data(
+        "numeric_solve",
+        {"expected_value": 10.0, "tolerance_rel": 0.0, "tolerance_abs": 0.0, "unit": "z"},
+    )
+    assert norm_zero is not None
+    assert norm_zero["tolerance_rel"] == pytest.approx(0.02)
+    assert norm_zero["tolerance_abs"] == pytest.approx(1e-4)
+    assert "unit" not in norm_zero
+
+    norm_none = normalize_math_interaction_data(
+        "numeric_solve",
+        {"expected_value": 0.5, "tolerance_rel": None, "tolerance_abs": None, "unit": "probabilidad"},
+    )
+    assert norm_none is not None
+    assert norm_none["tolerance_rel"] == pytest.approx(0.02)
+    assert norm_none["tolerance_abs"] == pytest.approx(1e-4)
+    assert "unit" not in norm_none
+
+    # Limpieza de unit basura vs preservacion de unidades reales
+    for junk in ("null", "none", "n/a", "adimensional", "unidades", "unidad", "z", "z-score", "probabilidad", "sin unidad"):
+        res_u = normalize_math_interaction_data("numeric_solve", {"expected_value": 1.0, "unit": junk})
+        assert res_u is not None and "unit" not in res_u, f"Junk unit '{junk}' should be stripped"
+    res_real = normalize_math_interaction_data("numeric_solve", {"expected_value": 100.0, "unit": "CLP"})
+    assert res_real is not None and res_real["unit"] == "CLP"
+
+    # math_error con fallback steps asegura error_step_index=1 consistente (nunca None)
+    me_fb = normalize_math_interaction_data("math_error", {"steps": ["Solo 1"], "error_step_index": None}, node_title="Varianza")
+    assert me_fb is not None
+    assert len(me_fb["steps"]) == 3
+    assert me_fb["error_step_index"] == 1
+
+    # verify_numeric_answer con tolerancias 0.0 y 0.0 aplica piso seguro
+    v_floor = verify_numeric_answer("10.1", 10.0, tolerance_rel=0.0, tolerance_abs=0.0)
+    assert v_floor["is_close"] is True
+
+    # Edge cases de unidad '%'
+    v_pct_prop = verify_numeric_answer("75", 0.75, unit="%")
+    assert v_pct_prop["is_close"] is True
+    assert v_pct_prop["parsed_value"] == pytest.approx(0.75)
+
+    v_pct_small = verify_numeric_answer("0.5%", 0.5, unit="%")
+    assert v_pct_small["is_close"] is True
+    assert v_pct_small["parsed_value"] == pytest.approx(0.5)
+
+    # verify_math_error_answer valida rango 0 <= expected_idx < len(steps)
+    v_oob = verify_math_error_answer("Sin error", {"steps": ["Paso 1", "Paso 2"], "error_step_index": 5})
+    assert v_oob["expected_error_step_index"] is None
+    assert v_oob["step_match"] is True
+
+    # Downgrade de step_derivation con codigo R en expected_latex -> concept (interaction_data=None)
+    downgraded = _normalize_prompt_item(
+        {
+            "id": "q1",
+            "question": "Filtra probabilidades positivas en R.",
+            "rubric_points": ["Filtra p > 0"],
+            "challenge_type": "step_derivation",
+            "language": "text",
+            "interaction_data": {"expected_latex": "p <- p[p > 0]", "variables": ["p"]},
+        },
+        p_idx=1,
+        node_title="Entropía en R",
+        nid="B1_T1",
+        engine_type="math_lab",
+        default_language="r",
+    )
+    assert downgraded["challenge_type"] == "concept"
+    assert downgraded["interaction_data"] is None
+
+    # Expresion matematica legitima en step_derivation se conserva intacta
+    kept_math = _normalize_prompt_item(
+        {
+            "id": "q2",
+            "question": "Deriva la entropía de Shannon.",
+            "rubric_points": ["Plantea sumatoria con log_2"],
+            "challenge_type": "step_derivation",
+            "language": "text",
+            "interaction_data": {"expected_latex": r"H(X) = -\sum p_i \log_2(p_i)", "variables": ["p_i"]},
+        },
+        p_idx=2,
+        node_title="Entropía de Shannon",
+        nid="B1_T1",
+        engine_type="math_lab",
+        default_language="r",
+    )
+    assert kept_math["challenge_type"] == "step_derivation"
+    assert kept_math["interaction_data"] is not None
+
+    # Tambien en regenerate_questions_with_ai se degrada step_derivation con codigo R (ej. pbinom)
+    def fake_regen_chat(_messages: list[dict[str, str]], **_kwargs: Any) -> AiCompletion:
+        return AiCompletion(
+            text=json.dumps(
+                {
+                    "eval_prompts": [
+                        {
+                            "id": "q1",
+                            "question": "Calcula acumulada binomial en R con \\(n=10\\).",
+                            "rubric_points": ["Usa pbinom con q=3"],
+                            "challenge_type": "step_derivation",
+                            "language": "text",
+                            "interaction_data": {"expected_latex": "pbinom(3, size = 10, prob = 0.5)"},
+                        }
+                    ]
+                }
+            ),
+            provider="gemini",
+            model="gemini-3.1-flash-lite",
+        )
+
+    monkeypatch.setattr(ai_router, "complete_chat", fake_regen_chat)
+    regen_out, _prov = ai_router.regenerate_questions_with_ai(
+        course_title="Estadística Computacional con R",
+        world_metaphor="Laboratorio Estadístico",
+        node_title="Distribución Binomial",
+        node_summary="Probabilidades binomiales",
+        story_script="La distribución binomial modela éxitos en $n$ ensayos.",
+        eval_prompts=[
+            {
+                "id": "q1",
+                "question": "Pregunta previa.",
+                "rubric_points": ["Criterio previo"],
+                "challenge_type": "step_derivation",
+                "language": "text",
+            }
+        ],
+        engine_type="math_lab",
+        branch="theory",
+        difficulty_level=0,
+    )
+    assert regen_out[0]["challenge_type"] == "concept"
+    assert regen_out[0]["interaction_data"] is None
+    assert "$n=10$" in regen_out[0]["question"]
+    assert r"\(" not in regen_out[0]["question"]
+
+
+def test_v160_polish_no_worked_example_jargon_in_fallback_or_math_lab_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fb_story = _build_fallback_story(
+        explanation_style="narrative",
+        title="Distribución Normal",
+        course_title="Estadística Computacional con R",
+        world_metaphor="Laboratorio de Datos",
+        text_snippet="La campana normal queda definida por su media y desviación estándar.",
+        key_phrases=["Identifica media y desviación", "Verifica área bajo la curva"],
+        engine_type="math_lab",
+        default_language="r",
+        branch="theory",
+    )
+    assert "worked example" not in fb_story.lower()
+    assert "ejemplo resuelto paso a paso" in fb_story.lower()
+
+    rules_r = _math_lab_architect_rules("r")
+    rules_text = _math_lab_architect_rules("text")
+    assert "worked example" not in rules_r.lower()
+    assert "worked example" not in rules_text.lower()
+
+    captured_prompts: list[str] = []
+
+    def capture_chat(messages: list[dict[str, str]], **_kwargs: Any) -> AiCompletion:
+        captured_prompts.extend(m["content"] for m in messages)
+        return AiCompletion(
+            text="Explicación clara con fórmula $$z = \\frac{x - \\mu}{\\sigma}$$ y ejemplo resuelto paso a paso.",
+            provider="gemini",
+            model="gemini-3.1-flash-lite",
+        )
+
+    monkeypatch.setattr(ai_router, "complete_chat", capture_chat)
+    ai_router.regenerate_story_with_ai(
+        course_title="Estadística Computacional con R",
+        world_metaphor="Laboratorio Estadístico",
+        node_title="Estandarización Z",
+        node_summary="Puntaje Z",
+        current_story="Historia anterior.",
+        eval_prompts=[{"id": "q1", "question": "Calcula z.", "rubric_points": ["Usa fórmula z"], "challenge_type": "numeric_solve"}],
+        engine_type="math_lab",
+        branch="theory",
+    )
+    assert captured_prompts
+    assert all("worked example" not in p.lower() for p in captured_prompts)
+
 
