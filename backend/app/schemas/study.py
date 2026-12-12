@@ -77,6 +77,7 @@ class EvaluateResponse(BaseModel):
     demoted: bool = False
     demotion_warning: bool = False
     questions_upgraded: bool = False
+    updated_eval_prompts: list[EvalPrompt] | None = None
 
 
 class RegenerateStoryResponse(BaseModel):

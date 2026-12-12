@@ -100,9 +100,12 @@ export default function IngestModal({
     if (open) {
       setCode(defaultCode)
       setTitle(defaultTitle)
+      setMetaphor('')
+      setFiles([])
       setMode('append')
       setEngineType('auto')
       setErr(null)
+      setResult(null)
     }
   }, [open, defaultCode, defaultTitle])
 
@@ -186,6 +189,9 @@ export default function IngestModal({
     const targetKey = defaultCode || result.course_code || result.course_id
     const targetPath = `/course/${encodeURIComponent(targetKey)}`
     setActiveCourse(targetKey)
+    setResult(null)
+    setFiles([])
+    setErr(null)
     onClose()
     if (location.pathname === targetPath) {
       await loadStudyTree(targetKey)
@@ -571,6 +577,27 @@ export default function IngestModal({
                   </div>
                   <p className="mt-0.5 leading-relaxed">{result.coverage_warning}</p>
                 </div>
+              </div>
+            )}
+
+            {result.warnings && result.warnings.length > 0 && (
+              <div
+                role="status"
+                className="rounded-md border border-amber-300 bg-amber-50/80 p-3 text-xs text-amber-950 dark:border-amber-800/80 dark:bg-amber-950/35 dark:text-amber-200"
+              >
+                <div className="mb-1 flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {result.fallback_used
+                      ? `Avisos de ingesta (${result.fallback_batches?.length ?? 0} lote(s) en respaldo local)`
+                      : `Avisos de ingesta (${result.warnings.length})`}
+                  </span>
+                </div>
+                <ul className="space-y-1 text-[11px] leading-relaxed">
+                  {result.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
               </div>
             )}
 

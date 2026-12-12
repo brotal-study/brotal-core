@@ -55,6 +55,16 @@ def _migrate_node_progress(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_courses(conn: sqlite3.Connection) -> None:
+    """Agrega columnas nuevas a courses de forma idempotente en bases existentes."""
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(courses);").fetchall()
+    }
+    if "dominant_language" not in cols:
+        conn.execute("ALTER TABLE courses ADD COLUMN dominant_language TEXT;")
+
+
 def init_db() -> None:
     conn = _connect()
     try:
@@ -62,6 +72,7 @@ def init_db() -> None:
         conn.execute("PRAGMA foreign_keys = ON;")
         _migrate_user_profile(conn)
         _migrate_node_progress(conn)
+        _migrate_courses(conn)
         conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
         conn.commit()
     finally:

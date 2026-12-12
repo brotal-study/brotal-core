@@ -293,7 +293,7 @@ def test_reingest_cleans_stale_nodes_filters_separators_and_manages_files(client
     inst = client.post("/api/v1/courses/install-pack", json=initial_pack)
     assert inst.status_code == 200
 
-    # Subir best_score de N1 y OLD1 para comprobar que N1 se conserva y OLD1 se limpia al re-ingestar
+    # Subir best_score de N1 y OLD1 para comprobar que replace limpia OLD1 y reinicia N1 (sin reciclar progreso viejo)
     ev1 = client.post(
         "/api/v1/study/local-inf2236/N1/evaluate",
         json={"answers": [{"prompt_id": "q1", "text": "Punto clave"}], "score": 9.0},
@@ -338,9 +338,10 @@ def test_reingest_cleans_stale_nodes_filters_separators_and_manages_files(client
     node_ids = {n["id"] for n in tree["nodes"]}
     assert "OLD1" not in node_ids
     assert "OLD1" not in tree["progress"]
-    # N1 sigue existiendo y conserva su best_score previo
+    # En modo replace completo, aunque el nuevo arbol reutilice ID 'N1', su progreso se reinicia limpio (v1.5.6)
     assert "N1" in node_ids
-    assert tree["progress"]["N1"]["best_score"] == 9.0
+    assert tree["progress"]["N1"]["best_score"] == 0.0
+    assert tree["progress"]["N1"]["mastery_level"] == 0
 
     # Ningun nodo puede llamarse '---', '===' ni tener menos de 3 caracteres alfanumericos
     for n in tree["nodes"]:

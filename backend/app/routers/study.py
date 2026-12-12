@@ -196,6 +196,52 @@ def get_course_tree(
     )
 
 
+def _build_evaluation_story_context(
+    conn: sqlite3.Connection,
+    course_id: str,
+    node_row: sqlite3.Row,
+) -> str:
+    """Devuelve el story_script permitido para evaluar/regenerar; en practice adjunta los parent_ids."""
+    base_story = str(node_row["story_script"] or "").strip()
+    branch = str(node_row["branch"] or "theory").strip().lower()
+    if branch != "practice":
+        return base_story
+
+    try:
+        raw_parents = json.loads(node_row["parent_ids_json"] or "[]")
+    except json.JSONDecodeError:
+        raw_parents = []
+    parent_ids = [str(p).strip() for p in raw_parents if str(p).strip()]
+    if not parent_ids:
+        return base_story
+
+    placeholders = ",".join("?" for _ in parent_ids)
+    parent_rows = conn.execute(
+        f"SELECT id, title, story_script FROM course_nodes WHERE course_id = ? AND id IN ({placeholders});",
+        (course_id, *parent_ids),
+    ).fetchall()
+    by_id = {str(r["id"]): r for r in parent_rows}
+
+    parent_sections: list[str] = []
+    for pid in parent_ids:
+        prow = by_id.get(pid)
+        if prow is None:
+            continue
+        p_story = str(prow["story_script"] or "").strip()
+        if not p_story:
+            continue
+        p_title = str(prow["title"] or pid).strip()
+        parent_sections.append(f"[Nodo base: {p_title} ({pid})]\n{p_story}")
+
+    if not parent_sections:
+        return base_story
+
+    joined_parents = "\n\n".join(parent_sections)
+    if base_story:
+        return f"{base_story}\n\n--- Contexto permitido de nodos base (parent_ids) ---\n{joined_parents}"
+    return f"--- Contexto permitido de nodos base (parent_ids) ---\n{joined_parents}"
+
+
 @router.post("/study/{course_id}/{node_id}/evaluate", response_model=EvaluateResponse)
 def post_evaluate_node(
     course_id: str,
@@ -231,12 +277,14 @@ def post_evaluate_node(
     prompt_reviews_raw: list[dict[str, Any]] = []
     routing_suggestion: str | None = None
 
+    eval_story_context = _build_evaluation_story_context(conn, real_course_id, node_row)
+
     # Si no se inyectaron covered_points ni score explicito, intentamos evaluar con ai_router
     if req.covered_points is None and req.score is None:
         try:
             ai_res = evaluate_with_ai(
                 node_title=node_row["title"],
-                story_script=node_row["story_script"] or "",
+                story_script=eval_story_context,
                 eval_prompts=eval_prompts,
                 answers_by_prompt=answers_by_prompt,
                 preferred_provider=ai_provider,
@@ -393,6 +441,7 @@ def post_evaluate_node(
     )
 
     questions_upgraded = False
+    updated_eval_prompts: list[EvalPrompt] | None = None
     leveled_up = (
         result.counted_mastery
         and result.mastery_level > current_mastery
@@ -411,7 +460,7 @@ def post_evaluate_node(
                 world_metaphor=_extract_world_metaphor(course_row),
                 node_title=node_row["title"],
                 node_summary=node_row["summary"] or "",
-                story_script=node_row["story_script"] or "",
+                story_script=eval_story_context,
                 eval_prompts=eval_prompts,
                 preferred_provider=ai_provider,
                 question_style=question_style,
@@ -430,8 +479,10 @@ def post_evaluate_node(
                     ),
                 )
                 questions_upgraded = True
+                updated_eval_prompts = validated_upgraded
         except Exception:  # noqa: BLE001 - conservar preguntas existentes si falla la IA
             questions_upgraded = False
+            updated_eval_prompts = None
 
     conn.commit()
 
@@ -460,6 +511,7 @@ def post_evaluate_node(
         demoted=result.demoted,
         demotion_warning=result.demotion_warning,
         questions_upgraded=questions_upgraded,
+        updated_eval_prompts=updated_eval_prompts,
     )
 
 
@@ -566,7 +618,7 @@ def post_regenerate_questions(
         world_metaphor=world_metaphor,
         node_title=node_row["title"],
         node_summary=node_row["summary"] or "",
-        story_script=node_row["story_script"] or "",
+        story_script=_build_evaluation_story_context(conn, real_course_id, node_row),
         eval_prompts=eval_prompts,
         preferred_provider=ai_provider,
         question_style=question_style,
@@ -1541,11 +1593,16 @@ def post_exam_route_day_check_evaluate(
 
     real_course_id = str(course_row["id"])
     node_rows = conn.execute(
-        "SELECT id, title, summary FROM course_nodes WHERE course_id = ?;",
+        "SELECT id, title, summary, story_script FROM course_nodes WHERE course_id = ?;",
         (real_course_id,),
     ).fetchall()
     nodes_by_id = {
-        str(r["id"]): {"id": str(r["id"]), "title": str(r["title"]), "summary": str(r["summary"] or "")}
+        str(r["id"]): {
+            "id": str(r["id"]),
+            "title": str(r["title"]),
+            "summary": str(r["summary"] or ""),
+            "story_script": str(r["story_script"] or ""),
+        }
         for r in node_rows
     }
 

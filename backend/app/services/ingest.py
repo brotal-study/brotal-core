@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,7 +45,11 @@ from app.services.pack_manager import (
     resolve_course_row,
 )
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_EXTENSIONS = {".pdf", ".pptx", ".docx", ".md", ".txt"}
+_CODE_LANGUAGES = ("java", "sql", "python", "c", "r")
+_ALL_PROMPT_LANGUAGES = ("java", "sql", "python", "c", "r", "en", "text")
 _SEPARATOR_LINE_RE = re.compile(r"(?m)^\s*(?:[-*_]{3,}|={3,})\s*$")
 
 
@@ -96,8 +102,31 @@ _C_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"\b(?:lenguaje\s+c|c\+\+|punteros\s+en\s+c)\b", re.IGNORECASE), 4),
 ]
 
+_R_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"(?:[a-zA-Z_][\w.]*\s*<-\s*|\s<-\s)"), 4),
+    (re.compile(r"\bggplot2?\b|\bggplot\s*\("), 5),
+    (re.compile(r"\bdata\.frame\s*\("), 5),
+    (re.compile(r"\b(?:rnorm|dnorm|pnorm|qnorm|rbinom|rpois|runif|rexp|rt|rchisq|set\.seed)\s*\("), 5),
+    (re.compile(r"\bsummary\s*\("), 3),
+    (
+        re.compile(
+            r"\b(?:lm|glm|aov|t\.test|chisq\.test|cor\.test|shapiro\.test|read\.csv|tibble|library|install\.packages)\s*\("
+        ),
+        4,
+    ),
+    (re.compile(r"```\s*(?:r|rlang)\b", re.IGNORECASE), 5),
+    (re.compile(r"%>%|\baes\s*\("), 4),
+    (
+        re.compile(
+            r"\b(?:rstudio|tidyverse|dplyr|lenguaje\s+r|con\s+r|estad[ií]stica\s+computacional\s+con\s+r|inf2121)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+]
+
 _GENERIC_CODE_TITLE_RE = re.compile(
-    r"\b(?:programaci[oó]n|algoritmos?|estructuras?\s+de\s+datos|bases?\s+de\s+datos|java|sql|python|poo|orientada\s+a\s+objetos)\b",
+    r"\b(?:programaci[oó]n|algoritmos?|estructuras?\s+de\s+datos|bases?\s+de\s+datos|java|sql|python|poo|orientada\s+a\s+objetos|rstudio|lenguaje\s+r|con\s+r|estad[ií]stica\s+computacional)\b",
     re.IGNORECASE,
 )
 
@@ -162,7 +191,7 @@ def detect_engine_type(
         if pat.search(header_text):
             english_score += weight * 2
 
-    scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0}
+    scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0, "r": 0}
 
     for pat, weight in _JAVA_PATTERNS:
         matches = len(pat.findall(combined))
@@ -192,6 +221,13 @@ def detect_engine_type(
         if pat.search(header_text):
             scores["c"] += weight * 2
 
+    for pat, weight in _R_PATTERNS:
+        matches = len(pat.findall(combined))
+        if matches:
+            scores["r"] += weight * min(matches, 4)
+        if pat.search(header_text):
+            scores["r"] += weight * 2
+
     best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
     has_title_signal = bool(_GENERIC_CODE_TITLE_RE.search(header_text))
     has_body_title_signal = len(_GENERIC_CODE_TITLE_RE.findall(body_text)) >= 2
@@ -206,6 +242,8 @@ def detect_engine_type(
                 best_lang = "sql"
             elif "python" in low_header:
                 best_lang = "python"
+            elif re.search(r"\b(?:rstudio|lenguaje\s+r|con\s+r|inf2121)\b", low_header):
+                best_lang = "r"
             elif "estructura de datos" in low_header or "estructuras de datos" in low_header:
                 best_lang = "c" if " c " in f" {low_header} " else "java"
             else:
@@ -213,6 +251,263 @@ def detect_engine_type(
         return ("code_lab", best_lang)
 
     return ("concept_tree", "text")
+
+
+_CODE_SNIPPET_SYNTAX_PATTERNS: dict[str, list[re.Pattern[str]]] = {
+    "java": [
+        re.compile(r"\b(?:public|private|protected)\s+(?:class|interface|void|static)\b"),
+        re.compile(r"\bclass\s+[A-Z]\w*"),
+        re.compile(r"\b(?:extends|implements)\s+[A-Z]\w*"),
+        re.compile(r"@Override\b|System\.out\.print|\btry\s*\{|\bcatch\s*\("),
+    ],
+    "sql": [
+        re.compile(r"\bSELECT\b[\s\S]{1,120}\bFROM\b", re.IGNORECASE),
+        re.compile(r"\b(?:CREATE\s+TABLE|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|GROUP\s+BY)\b", re.IGNORECASE),
+    ],
+    "python": [
+        re.compile(r"(?m)^\s*def\s+[a-zA-Z_]\w*\s*\("),
+        re.compile(r"\b(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|import\s+\w+|from\s+\w+\s+import|__init__\s*\()"),
+    ],
+    "c": [
+        re.compile(r"#include\s*<[\w.]+>"),
+        re.compile(r"\b(?:int\s+main\s*\(|printf\s*\(|scanf\s*\(|malloc\s*\(|typedef\s+struct\b)"),
+    ],
+    "r": [
+        re.compile(r"(?:[a-zA-Z_][\w.]*\s*<-\s*|\s<-\s)"),
+        re.compile(r"\b(?:ggplot|data\.frame|rnorm|dnorm|pnorm|qnorm|rbinom|rpois|runif|summary|lm|glm|t\.test|read\.csv|library)\s*\("),
+        re.compile(r"%>%"),
+    ],
+}
+
+_EXPLICIT_CODE_EXERCISE_RE = re.compile(
+    r"(?:```[a-zA-Z0-9+#_-]*\n[\s\S]{10,}?```|\b(?:implementa\s+(?:un|una|el|la)\s+(?:funci[oó]n|m[eé]todo|clase|consulta|script|algoritmo)|escribe\s+(?:un|una|el|la)\s+(?:funci[oó]n|consulta|c[oó]digo|script)|corrige\s+el\s+(?:bug|c[oó]digo|error\s+en\s+el\s+c[oó]digo))\b)",
+    re.IGNORECASE,
+)
+
+
+def _text_contains_code_signals(text: str, language: str = "java") -> bool:
+    """Devuelve True si el texto/chunk contiene codigo real o ejercicios de implementacion."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _EXPLICIT_CODE_EXERCISE_RE.search(raw):
+        return True
+    lang_key = language if language in _CODE_SNIPPET_SYNTAX_PATTERNS else None
+    patterns_to_check = (
+        _CODE_SNIPPET_SYNTAX_PATTERNS[lang_key]
+        if lang_key is not None
+        else [p for plist in _CODE_SNIPPET_SYNTAX_PATTERNS.values() for p in plist]
+    )
+    return any(pat.search(raw) for pat in patterns_to_check)
+
+
+def _classify_ingest_error(exc: Exception) -> str:
+    """Resume de forma legible la causa exacta de una excepcion en ingesta."""
+    msg = str(exc).strip()
+    low = msg.lower()
+    if "429" in low or "rate limit" in low or "too many requests" in low or "quota" in low:
+        kind = "rate_limit_429"
+    elif "timeout" in low or "timed out" in low:
+        kind = "timeout"
+    elif "api key" in low or "401" in low or "403" in low or "unauthorized" in low or "ningun proveedor" in low:
+        kind = "auth_or_no_provider"
+    elif isinstance(exc, json.JSONDecodeError) or "json" in low:
+        kind = "invalid_or_truncated_json"
+    else:
+        kind = type(exc).__name__
+    short_msg = msg[:180] if msg else type(exc).__name__
+    return f"{kind}: {short_msg}"
+
+
+_LANGUAGE_SCOPE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
+    ("quantifiers/contables", re.compile(r"\b(?:quantifiers?|countable|uncountable|how\s+much|how\s+many|some\s*/\s*any|a\s+lot\s+of)\b", re.IGNORECASE)),
+    ("there is/are", re.compile(r"\b(?:there\s+is|there\s+are|there\s+isn'?t|there\s+aren'?t)\b", re.IGNORECASE)),
+    ("present continuous", re.compile(r"\b(?:present\s+continuous|present\s+progressive)\b", re.IGNORECASE)),
+    ("past simple", re.compile(r"\b(?:past\s+simple|simple\s+past)\b", re.IGNORECASE)),
+    ("have got", re.compile(r"\b(?:have\s+got|has\s+got|haven'?t\s+got|hasn'?t\s+got)\b", re.IGNORECASE)),
+    ("possessives", re.compile(r"\b(?:possessive\s+adjectives?|possessive\s+pronouns?|genitivo\s+saj[oó]n)\b", re.IGNORECASE)),
+]
+
+_CODE_SCOPE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
+    ("SQL JOIN", re.compile(r"\b(?:inner|left|right|full|cross)\s+join\b|\bjoin\s+\w+\s+on\b", re.IGNORECASE)),
+    ("SQL GROUP BY/HAVING", re.compile(r"\b(?:group\s+by|having)\b", re.IGNORECASE)),
+    ("try/catch/excepciones", re.compile(r"\b(?:try\s*\{|catch\s*\(|throws\b|try/catch|checked\s+exception)\b", re.IGNORECASE)),
+    ("herencia/@Override", re.compile(r"\b(?:@Override|extends\s+[A-Z]\w*|implements\s+[A-Z]\w*|super\s*\()\b")),
+    ("concurrencia", re.compile(r"\b(?:synchronized|ExecutorService|CompletableFuture)\b")),
+]
+
+
+def _prompt_combined_text(prompt: dict[str, Any]) -> str:
+    parts = [
+        str(prompt.get("question") or ""),
+        " ".join(str(r) for r in (prompt.get("rubric_points") or [])),
+        str(prompt.get("starter_code") or ""),
+    ]
+    idata = prompt.get("interaction_data")
+    if isinstance(idata, dict) and idata:
+        parts.append(json.dumps(idata, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def _audit_and_guard_node_scope(
+    nodes: list[dict[str, Any]],
+    *,
+    engine_type: str,
+    existing_node_stories: dict[str, str] | None = None,
+) -> list[str]:
+    """Chequeo ligero post-generacion para detectar y corregir fugas evidentes de alcance antes de persistir."""
+    if engine_type == "language_studio":
+        families = _LANGUAGE_SCOPE_FAMILIES
+    elif engine_type == "code_lab":
+        families = _CODE_SCOPE_FAMILIES
+    else:
+        return []
+
+    story_by_id: dict[str, str] = dict(existing_node_stories or {})
+    for node in nodes:
+        nid = str(node.get("id") or "")
+        if nid:
+            story_by_id[nid] = "\n".join(
+                [
+                    str(node.get("title") or ""),
+                    str(node.get("summary") or ""),
+                    str(node.get("story_script") or ""),
+                ]
+            )
+
+    warnings: list[str] = []
+    for node in nodes:
+        nid = str(node.get("id") or "")
+        title = str(node.get("title") or nid)
+        branch = str(node.get("branch") or "theory").lower()
+        allowed_parts = [story_by_id.get(nid, "")]
+        if branch == "practice":
+            for pid in node.get("parent_ids") or []:
+                p_txt = story_by_id.get(str(pid), "")
+                if p_txt:
+                    allowed_parts.append(p_txt)
+        allowed_text = "\n".join(allowed_parts)
+        if not allowed_text.strip():
+            continue
+
+        prompts = list(node.get("eval_prompts") or [])
+        if not prompts:
+            continue
+
+        clean_prompts: list[dict[str, Any]] = []
+        leaked_entries: list[tuple[dict[str, Any], list[str]]] = []
+
+        for prompt in prompts:
+            p_text = _prompt_combined_text(prompt)
+            leaked_fams = [
+                fam_name
+                for fam_name, pat in families
+                if pat.search(p_text) and not pat.search(allowed_text)
+            ]
+            if leaked_fams:
+                leaked_entries.append((prompt, leaked_fams))
+            else:
+                clean_prompts.append(prompt)
+
+        if not leaked_entries:
+            continue
+
+        all_leaked_names = sorted({f for _, fams in leaked_entries for f in fams})
+        if branch == "theory" and clean_prompts:
+            # Eliminar preguntas con fuga evidente si quedan preguntas limpias del nodo
+            reindexed: list[dict[str, Any]] = []
+            for idx, cp in enumerate(clean_prompts, start=1):
+                item = dict(cp)
+                item["id"] = f"q{idx}"
+                reindexed.append(item)
+            node["eval_prompts"] = reindexed
+            msg = (
+                f"Alcance corregido en '{title}' ({nid}): se descartaron {len(leaked_entries)} "
+                f"pregunta(s) fuera del story_script ({', '.join(all_leaked_names)})."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
+        else:
+            # Conservar al menos las preguntas pero podar rubric_points con fuga si queda >= 1 criterio limpio
+            for prompt, _fams in leaked_entries:
+                rpts = list(prompt.get("rubric_points") or [])
+                kept_rpts = [
+                    rp
+                    for rp in rpts
+                    if not any(pat.search(str(rp)) and not pat.search(allowed_text) for _, pat in families)
+                ]
+                if kept_rpts and len(kept_rpts) < len(rpts):
+                    prompt["rubric_points"] = kept_rpts
+            msg = (
+                f"Alerta de alcance en '{title}' ({nid}): algunas preguntas mencionan temas ausentes "
+                f"en el story_script permitido ({', '.join(all_leaked_names)})."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
+
+    return warnings
+
+
+def _infer_existing_course_language(
+    conn: sqlite3.Connection,
+    existing_row: sqlite3.Row,
+) -> str | None:
+    """Infiere el lenguaje dominante real de un ramo existente antes de caer al fallback Java."""
+    row_keys = set(existing_row.keys())
+    if "dominant_language" in row_keys:
+        persisted = str(existing_row["dominant_language"] or "").strip().lower()
+        if persisted in _CODE_LANGUAGES:
+            return persisted
+
+    if "pack_metadata_json" in row_keys and existing_row["pack_metadata_json"]:
+        try:
+            meta = json.loads(existing_row["pack_metadata_json"])
+            if isinstance(meta, dict):
+                meta_lang = str(meta.get("dominant_language") or "").strip().lower()
+                if meta_lang in _CODE_LANGUAGES:
+                    return meta_lang
+        except json.JSONDecodeError:
+            pass
+
+    node_rows = conn.execute(
+        "SELECT eval_prompts_json, story_script FROM course_nodes WHERE course_id = ?;",
+        (existing_row["id"],),
+    ).fetchall()
+    lang_counts: Counter[str] = Counter()
+    fence_counts: Counter[str] = Counter()
+    for nr in node_rows:
+        try:
+            prompts = json.loads(nr["eval_prompts_json"] or "[]")
+        except json.JSONDecodeError:
+            prompts = []
+        if isinstance(prompts, list):
+            for p in prompts:
+                if not isinstance(p, dict):
+                    continue
+                pl = str(p.get("language") or "").strip().lower()
+                if pl in ("cpp", "c++"):
+                    pl = "c"
+                elif pl in ("rlang", "r-lang", "rstudio"):
+                    pl = "r"
+                if pl in _CODE_LANGUAGES:
+                    lang_counts[pl] += 1
+        story = str(nr["story_script"] or "")
+        for m in re.finditer(r"```\s*(java|sql|python|py|c|cpp|c\+\+|r|rlang)\b", story, flags=re.IGNORECASE):
+            fl = m.group(1).lower()
+            if fl == "py":
+                fl = "python"
+            elif fl in ("cpp", "c++"):
+                fl = "c"
+            elif fl == "rlang":
+                fl = "r"
+            if fl in _CODE_LANGUAGES:
+                fence_counts[fl] += 1
+
+    if lang_counts:
+        return lang_counts.most_common(1)[0][0]
+    if fence_counts:
+        return fence_counts.most_common(1)[0][0]
+    return None
 
 
 def _fallback_starter_code(
@@ -223,10 +518,33 @@ def _fallback_starter_code(
     index: int = 1,
 ) -> str:
     """Genera un starter_code realista y autocontenido segun lenguaje y tipo de desafio."""
-    lang = language if language in ("java", "sql", "python", "c") else "java"
+    lang = language if language in _CODE_LANGUAGES else "java"
     clean_cls = re.sub(r"[^a-zA-Z0-9]", "", node_title.title())[:18] or f"Modulo{index}"
     if not clean_cls[0].isalpha():
         clean_cls = f"Clase{clean_cls}"
+
+    if lang == "r":
+        if challenge_type == "debug":
+            return (
+                f"# Caso en R: {node_title}\n"
+                "muestra <- c(14.2, 16.5, NA, 18.1, 15.8)\n"
+                "# BUG: sin omitir valores faltantes (NA), mean() y sd() propagan NA\n"
+                "media_muestral <- mean(muestra)\n"
+                "desv_muestral <- sd(muestra)\n"
+                "resumen <- data.frame(media = media_muestral, sd = desv_muestral)\n"
+                "print(resumen)\n"
+            )
+        if challenge_type == "trace":
+            return (
+                f"# Traza en R: {node_title}\n"
+                "datos <- data.frame(\n"
+                "  grupo = c('A', 'A', 'B', 'B'),\n"
+                "  valor = c(10, 14, 20, 26)\n"
+                ")\n"
+                "datos$ajustado <- ifelse(datos$grupo == 'A', datos$valor * 2, datos$valor - 5)\n"
+                "summary(datos$ajustado)\n"
+            )
+        return "# Implementa tu solución en R aquí"
 
     if lang == "sql":
         if challenge_type == "debug":
@@ -360,7 +678,7 @@ def _build_fallback_code_lab_prompts(
     node_index: int = 1,
 ) -> list[dict[str, Any]]:
     """Construye los eval_prompts de un nodo code_lab combinando teoria + practica de codigo real."""
-    lang = default_language if default_language in ("java", "sql", "python", "c") else "java"
+    lang = default_language if default_language in _CODE_LANGUAGES else "java"
     lang_upper = lang.upper()
     q_concept = _build_fallback_question(
         question_style=question_style,
@@ -754,11 +1072,13 @@ def _normalize_prompt_item(
     raw_lang = str(raw_prompt.get("language") or "").strip().lower()
     if raw_lang in ("cpp", "c++"):
         raw_lang = "c"
+    elif raw_lang in ("rlang", "r-lang", "rstudio"):
+        raw_lang = "r"
     elif raw_lang in ("english", "eng", "en-us", "en-gb", "en-au"):
         raw_lang = "en"
     if engine_type == "language_studio" or challenge_type in LANGUAGE_CHALLENGE_TYPES:
         language = "en"
-    elif raw_lang in ("java", "sql", "python", "c", "en", "text"):
+    elif raw_lang in _ALL_PROMPT_LANGUAGES:
         language = raw_lang
     else:
         language = default_language if engine_type == "code_lab" else "text"
@@ -1321,7 +1641,7 @@ def _build_fallback_story(
         )
     code_section = (
         f"\n\n{_fallback_story_code_block(title, default_language)}\n\n"
-        if engine_type == "code_lab"
+        if engine_type == "code_lab" and _text_contains_code_signals(text_snippet, default_language)
         else "\n\n"
     )
     if explanation_style == "direct":
@@ -1396,6 +1716,10 @@ def _fallback_nodes_from_chunks(
 
     selected = segments[:8]
     theory_count = max(4, len(selected) - 2)
+    course_has_code = any(
+        _text_contains_code_signals(f"{c.section_title}\n{c.content}", default_language)
+        for c in chunks
+    )
     nodes: list[dict[str, Any]] = []
 
     for i, (sec_title, text_snippet) in enumerate(selected, start=1):
@@ -1456,7 +1780,11 @@ def _fallback_nodes_from_chunks(
                 key_phrases=key_phrases,
                 node_index=i,
             )
-        elif engine_type == "code_lab":
+        elif engine_type == "code_lab" and (
+            _text_contains_code_signals(text_snippet, default_language)
+            if branch == "theory"
+            else course_has_code
+        ):
             eval_prompts = _build_fallback_code_lab_prompts(
                 branch=branch,
                 title=title,
@@ -1482,7 +1810,7 @@ def _fallback_nodes_from_chunks(
                     "question": q_text,
                     "rubric_points": [p[:160] for p in key_phrases[:3]],
                     "challenge_type": "concept",
-                    "language": "text",
+                    "language": default_language if engine_type == "code_lab" else "text",
                     "starter_code": None,
                 }
             ]
@@ -1781,33 +2109,50 @@ def _group_chunks_into_batches(
     return balanced
 
 
+def _code_lab_comment_placeholder(language: str) -> str:
+    lang = language if language in _CODE_LANGUAGES else "java"
+    if lang == "sql":
+        return "-- Implementa tu consulta SQL aquí"
+    if lang == "python":
+        return "# Implementa tu solución en Python aquí"
+    if lang == "r":
+        return "# Implementa tu solución en R aquí"
+    if lang == "c":
+        return "/* Implementa tu solución en C aquí */"
+    return "// Implementa tu solución en Java aquí"
+
+
 def _code_lab_architect_rules(default_language: str) -> str:
-    lang = default_language if default_language in ("java", "sql", "python", "c") else "java"
+    lang = default_language if default_language in _CODE_LANGUAGES else "java"
+    placeholder = _code_lab_comment_placeholder(lang)
     return (
         f"\nMODO ESPECIAL `code_lab` ACTIVO (Lenguaje dominante: `{lang}`):\n"
-        f"- BLOQUE DE CODIGO EN `story_script` (SOLO EN `branch: \"theory\"`): En cada nodo `theory` cuando "
-        f"`engine_type == \"code_lab\"`, incluye en `story_script` 1 ejemplo de codigo real corto y limpio (10 a 22 lineas) "
-        f"en un bloque Markdown cercado (```{lang} ... ```) — o hasta 2 micro-fragmentos de 4 a 8 lineas si contrastan un "
-        f"error vs. su correccion — que enseñe explicitamente la sintaxis, anotaciones y mecanismos evaluados.\n"
-        f"- En cada nodo `branch: \"theory\"` (Leccion): genera 2 a 3 `eval_prompts` estrictamente sobre ese concepto, "
-        f"combinando 1 pregunta conceptual (`\"challenge_type\": \"concept\"`, `\"starter_code\": null`) + 1 a 2 desafios "
-        f"de codigo reales (`\"challenge_type\": \"trace\" | \"debug\" | \"implement\"`, `\"language\": \"{lang}\"`).\n"
+        f"- BLOQUE DE CODIGO EN `story_script` (SOLO EN `branch: \"theory\"` cuando el apunte del tema incluye codigo): "
+        f"Cuando el tema del nodo `theory` involucra codigo, sintaxis o implementacion real en `{lang}`, incluye en "
+        f"`story_script` 1 ejemplo de codigo real corto y limpio (10 a 22 lineas) en un bloque Markdown cercado "
+        f"(```{lang} ... ```) — o hasta 2 micro-fragmentos de 4 a 8 lineas si contrastan un error vs. su correccion — "
+        f"que enseñe explicitamente la sintaxis y mecanismos evaluados. Si el nodo `theory` es puramente conceptual o "
+        f"matematico sin codigo en los apuntes, NO inventes codigo desconectado.\n"
+        f"- En cada nodo `branch: \"theory\"` (Leccion): genera 2 a 3 `eval_prompts` estrictamente sobre ese concepto. "
+        f"Si el apunte de ese tema contiene codigo o ejercicios de implementacion, combina 1 pregunta conceptual "
+        f"(`\"challenge_type\": \"concept\"`, `\"starter_code\": null`) + 1 a 2 desafios de codigo reales "
+        f"(`\"challenge_type\": \"trace\" | \"debug\" | \"implement\"`, `\"language\": \"{lang}\"`). "
+        f"Si el tema del nodo es puramente conceptual/teorico, genera 2 a 3 preguntas `\"concept\"` rigurosas.\n"
         f"- En cada nodo `branch: \"practice\"` (Taller / Simulacro / Laboratorio): PROHIBIDO escribir clase teorica larga "
         f"en `story_script` (solo briefing accionable de 2 a 4 lineas indicando objetivo, escenario y conceptos integrados). "
-        f"A cambio, genera 6 a 8 desafios practicos de codigo reales variados (`\"challenge_type\": \"debug\"`, `\"implement\"` "
-        f"y `\"trace\"`, `\"language\": \"{lang}\"`) estilo certamen universitario integrando sus `parent_ids`.\n"
+        f"A cambio, genera 6 a 8 desafios practicos variados (`\"challenge_type\": \"debug\"`, `\"implement\"`, `\"trace\"` "
+        f"o `\"concept\"` segun el material de sus `parent_ids`, `\"language\": \"{lang}\"`) estilo certamen universitario.\n"
         f"- REGLA ESTRICTA DE `starter_code` Y `question`:\n"
         f"  * `debug` y `trace`: SI incluyen el codigo completo necesario en `starter_code` (con el bug concreto a "
         f"corregir o el fragmento completo a trazar paso a paso), SIEMPRE formateado en multiples lineas con `\\n` "
         f"e indentacion de 2 o 4 espacios (PROHIBIDO entregar el codigo en una sola linea).\n"
         f"  * PROHIBIDO DUPLICAR CODIGO EN `question`: Cuando exista `starter_code` (`debug` o `trace`), `question` "
         f"NUNCA debe repetir ni incluir el codigo (solo debe indicar la tarea: que bug corregir o que trazar).\n"
-        f"  * `implement` en nodos basicos/intermedios (clases, constructores, arreglos, herencia basica, excepciones basicas): "
-        f"`starter_code` DEBE ir vacio (`\"\"`) o solo un comentario de 1 linea (`// Implementa tu solución en Java aquí`) "
-        f"— PROHIBIDO regalar el esqueleto resuelto de la clase/metodos con `// TODO`.\n"
-        f"  * `implement` en nodos avanzados (patrones de diseno, Swing/MVC, integraciones): solo puede incluir "
-        f"clases/interfaces auxiliares de contexto que el estudiante usara, NUNCA el esqueleto ya resuelto del metodo o "
-        f"clase que debe construir.\n"
+        f"  * `implement` en nodos basicos/intermedios: `starter_code` DEBE ir vacio (`\"\"`) o solo un comentario de 1 linea "
+        f"(`{placeholder}`) — PROHIBIDO regalar el esqueleto resuelto de la clase/funcion/script con `TODO`.\n"
+        f"  * `implement` en nodos avanzados (patrones de diseno, pipelines, integraciones): solo puede incluir "
+        f"estructuras auxiliares de contexto que el estudiante usara, NUNCA el esqueleto ya resuelto del metodo o "
+        f"funcion que debe construir.\n"
     )
 
 
@@ -1875,6 +2220,7 @@ def _generate_nodes_with_ai(
     engine_type: str = "concept_tree",
     default_language: str = "text",
     digest_text: str | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Usa ai_router para sintetizar un arbol profundo de 8..16 nodos (copa theory + raices practice/examenes)."""
     if digest_text is None:
@@ -1892,6 +2238,7 @@ def _generate_nodes_with_ai(
         engine_extra = ""
         lang_hint = "text"
 
+    impl_placeholder = _code_lab_comment_placeholder(lang_hint)
     prompt_examples_json = (
         '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
         '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}},\n'
@@ -1901,7 +2248,7 @@ def _generate_nodes_with_ai(
         else (
             f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
             f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}},\n'
-            f'        {{"id": "q3", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "implement", "language": "{lang_hint}", "starter_code": "// Implementa tu solución en Java aquí"}}\n'
+            f'        {{"id": "q3", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "implement", "language": "{lang_hint}", "starter_code": "{impl_placeholder}"}}\n'
         )
     )
 
@@ -1927,7 +2274,8 @@ def _generate_nodes_with_ai(
         "fundamentales con `**negrita**` (ej. `**polimorfismo dinamico**`, `**@Override**`, `**pasa por valor**`).\n"
         "3. CONTRATO ESTRICTO DE COBERTURA EXPLICACION <-> PREGUNTAS: En nodos `theory`, el `story_script` DEBE explicar de "
         "forma explicita y suficiente TODOS los conceptos, sintaxis, anotaciones y `rubric_points` que se evaluaran en "
-        "`eval_prompts` de ese nodo. PROHIBIDO exigir en `eval_prompts` sintaxis o conceptos que no aparezcan en el arbol.\n"
+        "`eval_prompts` de ese nodo. PROHIBIDO exigir en `eval_prompts` sintaxis, reglas o conceptos que no aparezcan "
+        "explicados en el `story_script` de ESTE nodo (o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`).\n"
         "4. Ningun titulo (`title`) puede ser una linea separadora (`---`, `===`, `***`), ni tener menos de 3 caracteres "
         "alfanumericos, ni repetir subtitulos genericos crudos ('Core Structures', 'Essential Uses', 'Common Spanish-Speaker Traps').\n"
         "5. Los nodos iniciales de los 3 a 4 bloques 'theory' llevan `parent_ids: []`. Los siguientes niveles de cada bloque "
@@ -2036,44 +2384,34 @@ def _generate_nodes_with_ai(
                         ],
                         node_index=idx + 1,
                     )
-            elif engine_type == "code_lab":
-                has_code_challenge = any(
-                    cp.get("challenge_type") in ("trace", "debug", "implement")
-                    for cp in clean_prompts
-                )
-                if not has_code_challenge:
-                    fallback_code_prompts = _build_fallback_code_lab_prompts(
-                        branch=branch,
+
+            clean_story = _strip_bullet_lists(str(n.get("story_script") or ""))
+            if not clean_prompts:
+                if branch == "practice":
+                    clean_prompts = _build_fallback_concept_practice_prompts(
                         title=safe_title,
                         course_title=course_title,
                         world_metaphor=world_metaphor,
                         question_style=question_style,
                         key_phrases=[
-                            f"Define y aplica correctamente {safe_title}",
-                            f"Maneja casos borde y sintaxis de {default_language.upper()}",
+                            f"Integra los conceptos principales de {safe_title}",
+                            f"Aplica con precision los criterios de {course_title}",
                         ],
-                        default_language=default_language,
-                        node_index=idx + 1,
                     )
-                    if clean_prompts and branch == "theory":
-                        clean_prompts = [clean_prompts[0], *fallback_code_prompts[1:]]
-                    else:
-                        clean_prompts = fallback_code_prompts
-
-            if not clean_prompts:
-                clean_prompts = [
-                    {
-                        "id": "q1",
-                        "question": f"¿Como explicarias {safe_title} y su aplicacion practica?",
-                        "rubric_points": [
-                            f"Define la idea principal de {safe_title}",
-                            "Conecta el concepto con un caso practico del ramo",
-                        ],
-                        "challenge_type": "concept",
-                        "language": lang_hint,
-                        "starter_code": None,
-                    }
-                ]
+                else:
+                    clean_prompts = [
+                        {
+                            "id": "q1",
+                            "question": f"¿Como explicarias {safe_title} y su aplicacion practica?",
+                            "rubric_points": [
+                                f"Define la idea principal de {safe_title}",
+                                "Conecta el concepto con un caso practico del ramo",
+                            ],
+                            "challenge_type": "concept",
+                            "language": lang_hint,
+                            "starter_code": None,
+                        }
+                    ]
 
             normalized_nodes.append(
                 {
@@ -2083,14 +2421,25 @@ def _generate_nodes_with_ai(
                     "block": safe_block,
                     "title": safe_title,
                     "summary": str(n.get("summary") or f"Conceptos clave de {course_title}"),
-                    "story_script": _strip_bullet_lists(str(n.get("story_script") or "")),
+                    "story_script": clean_story,
                     "eval_prompts": clean_prompts,
                     "storyboard_ref": None,
                 }
             )
 
+        scope_warnings = _audit_and_guard_node_scope(normalized_nodes, engine_type=engine_type)
+        if warnings_out is not None and scope_warnings:
+            warnings_out.extend(scope_warnings)
         return (normalized_nodes, comp.provider)
-    except (AiProviderError, ValueError, KeyError, json.JSONDecodeError):
+    except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        reason = _classify_ingest_error(exc)
+        logger.warning(
+            "Ingesta single-pass fallo para %s (%s) — activando fallback local",
+            course_code,
+            reason,
+        )
+        if warnings_out is not None:
+            warnings_out.append(f"La generacion con IA fallo ({reason}); se uso respaldo local.")
         fallback = _fallback_nodes_from_chunks(
             course_title=course_title,
             world_metaphor=world_metaphor,
@@ -2139,6 +2488,10 @@ def _fallback_batch_nodes_from_chunks(
 
     theory_segments = segments[:4] if len(segments) >= 5 else segments[:3]
     practice_seg = segments[len(theory_segments)] if len(segments) > len(theory_segments) else segments[-1]
+    batch_has_code = any(
+        _text_contains_code_signals(f"{c.section_title}\n{c.content}", default_language)
+        for c in chunks
+    )
 
     nodes: list[dict[str, Any]] = []
     theory_ids: list[str] = []
@@ -2191,7 +2544,7 @@ def _fallback_batch_nodes_from_chunks(
                 key_phrases=key_phrases,
                 node_index=t_idx,
             )
-        elif engine_type == "code_lab":
+        elif engine_type == "code_lab" and _text_contains_code_signals(text_snippet, default_language):
             eval_prompts = _build_fallback_code_lab_prompts(
                 branch="theory",
                 title=title,
@@ -2209,7 +2562,7 @@ def _fallback_batch_nodes_from_chunks(
                     "question": q_text,
                     "rubric_points": [p[:160] for p in key_phrases[:3]],
                     "challenge_type": "concept",
-                    "language": "text",
+                    "language": default_language if engine_type == "code_lab" else "text",
                     "starter_code": None,
                 },
                 {
@@ -2220,7 +2573,7 @@ def _fallback_batch_nodes_from_chunks(
                         key_phrases[0][:160],
                     ],
                     "challenge_type": "concept",
-                    "language": "text",
+                    "language": default_language if engine_type == "code_lab" else "text",
                     "starter_code": None,
                 },
             ]
@@ -2276,7 +2629,7 @@ def _fallback_batch_nodes_from_chunks(
             key_phrases=p_key_phrases,
             node_index=batch_index,
         )
-    elif engine_type == "code_lab":
+    elif engine_type == "code_lab" and batch_has_code:
         p_prompts = _build_fallback_code_lab_prompts(
             branch="practice",
             title=p_title,
@@ -2353,6 +2706,8 @@ def _generate_multipass_nodes_with_ai(
     block_root_ids: set[str] = set()
     prior_index: list[dict[str, str]] = []
     ai_providers_used: list[str] = []
+    fallback_batches: list[int] = []
+    warnings: list[str] = []
 
     total_chunks_acc = 0
     sampled_chunks_acc = 0
@@ -2387,8 +2742,9 @@ def _generate_multipass_nodes_with_ai(
             "Marca 3 a 6 conceptos clave con `**negrita**` e incluye 2 a 3 `eval_prompts` estrictamente sobre ese tema.\n"
             "   - En `practice`: PROHIBIDO escribir clase teorica larga en `story_script`; guarda UNICAMENTE un briefing "
             "corto y accionable de 2 a 4 lineas y genera **6 a 8 `eval_prompts` variados e integradores**.\n"
-            "2. CONTRATO ESTRICTO EXPLICACION <-> PREGUNTAS: todo lo evaluado en `eval_prompts` de un nodo `theory` "
-            "debe estar explicado en su `story_script`.\n"
+            "2. CONTRATO ESTRICTO EXPLICACION <-> PREGUNTAS: todo lo evaluado en `eval_prompts` debe estar explicado "
+            "en el `story_script` de ESTE nodo (o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`). "
+            "PROHIBIDO exigir en `eval_prompts` sintaxis, reglas o conceptos ausentes en ese contexto.\n"
             "3. NO dupliques temas ya cubiertos en bloques previos (revisa el indice de bloques anteriores).\n"
             "4. Ningun titulo puede ser una linea separadora ni repetir subtitulos genericos crudos.\n"
             f"5. Estilo de preguntas: {q_rule} Cada pregunta lleva 2 a 3 `rubric_points` verificables.\n"
@@ -2536,29 +2892,6 @@ def _generate_multipass_nodes_with_ai(
                             ],
                             node_index=n_idx + 1,
                         )
-                elif engine_type == "code_lab":
-                    has_code_challenge = any(
-                        cp.get("challenge_type") in ("trace", "debug", "implement")
-                        for cp in clean_prompts
-                    )
-                    if not has_code_challenge:
-                        fallback_code_prompts = _build_fallback_code_lab_prompts(
-                            branch=branch,
-                            title=safe_title,
-                            course_title=course_title,
-                            world_metaphor=world_metaphor,
-                            question_style=question_style,
-                            key_phrases=[
-                                f"Define y aplica correctamente {safe_title}",
-                                f"Maneja casos borde y sintaxis de {default_language.upper()}",
-                            ],
-                            default_language=default_language,
-                            node_index=n_idx + 1,
-                        )
-                        if clean_prompts and branch == "theory":
-                            clean_prompts = [clean_prompts[0], *fallback_code_prompts[1:]]
-                        else:
-                            clean_prompts = fallback_code_prompts
 
                 if not clean_prompts:
                     if branch == "practice":
@@ -2608,7 +2941,16 @@ def _generate_multipass_nodes_with_ai(
                     {"id": str(bn["id"]), "title": str(bn["title"]), "block": str(bn["block"])}
                 )
 
-        except (AiProviderError, ValueError, KeyError, json.JSONDecodeError):
+        except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            reason = _classify_ingest_error(exc)
+            fallback_batches.append(b_idx)
+            warn_msg = f"Lote {b_idx}/{total_batches} cayó a respaldo local ({reason})."
+            warnings.append(warn_msg)
+            logger.warning(
+                "Ingesta multi-pasada %s — %s",
+                course_code,
+                warn_msg,
+            )
             fb_nodes = _fallback_batch_nodes_from_chunks(
                 batch_index=b_idx,
                 course_title=course_title,
@@ -2650,6 +2992,17 @@ def _generate_multipass_nodes_with_ai(
             cleaned_parents = [first_theory_id]
         node["parent_ids"] = cleaned_parents
 
+    scope_warnings = _audit_and_guard_node_scope(assembled, engine_type=engine_type)
+    warnings.extend(scope_warnings)
+
+    if fallback_batches and not ai_providers_used:
+        logger.error(
+            "Ingesta multi-pasada %s: todos los bloques (%d/%d) cayeron a respaldo local",
+            course_code,
+            len(fallback_batches),
+            total_batches,
+        )
+
     coverage_pct = min(100, round(sampled_chars_acc * 100 / max(1, total_chars_acc)))
     coverage_warning: str | None = None
     if coverage_pct < 85:
@@ -2660,6 +3013,13 @@ def _generate_multipass_nodes_with_ai(
             "extenso en tandas usando Agregar al árbol."
         )
 
+    if not ai_providers_used:
+        provider_used = "local_fallback"
+    elif not fallback_batches:
+        provider_used = ai_providers_used[0]
+    else:
+        provider_used = "partial_fallback"
+
     coverage_stats = {
         "total_chunks": total_chunks_acc,
         "sampled_chunks": sampled_chunks_acc,
@@ -2667,8 +3027,10 @@ def _generate_multipass_nodes_with_ai(
         "sampled_chars": sampled_chars_acc,
         "coverage_pct": coverage_pct,
         "coverage_warning": coverage_warning,
+        "fallback_used": bool(fallback_batches),
+        "fallback_batches": fallback_batches,
+        "warnings": warnings,
     }
-    provider_used = ai_providers_used[0] if ai_providers_used else "local_fallback"
     return (assembled, provider_used, coverage_stats)
 
 
@@ -2701,6 +3063,10 @@ def _fallback_append_nodes_from_chunks(
 
     selected = segments[:4]
     theory_count = max(1, len(selected) - 1)
+    course_has_code = any(
+        _text_contains_code_signals(f"{c.section_title}\n{c.content}", default_language)
+        for c in chunks
+    )
     nodes: list[dict[str, Any]] = []
     prev_theory_id = anchor_id
 
@@ -2753,7 +3119,11 @@ def _fallback_append_nodes_from_chunks(
                 key_phrases=key_phrases,
                 node_index=i,
             )
-        elif engine_type == "code_lab":
+        elif engine_type == "code_lab" and (
+            _text_contains_code_signals(text_snippet, default_language)
+            if branch == "theory"
+            else course_has_code
+        ):
             eval_prompts = _build_fallback_code_lab_prompts(
                 branch=branch,
                 title=title,
@@ -2779,7 +3149,7 @@ def _fallback_append_nodes_from_chunks(
                     "question": q_text,
                     "rubric_points": [p[:160] for p in key_phrases[:3]],
                     "challenge_type": "concept",
-                    "language": "text",
+                    "language": default_language if engine_type == "code_lab" else "text",
                     "starter_code": None,
                 }
             ]
@@ -2814,6 +3184,8 @@ def _generate_append_nodes_with_ai(
     engine_type: str = "concept_tree",
     default_language: str = "text",
     digest_text: str | None = None,
+    existing_node_stories: dict[str, str] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Genera entre 2 y 6 nodos nuevos conectados al arbol existente sin tocar los nodos previos."""
     if digest_text is None:
@@ -2848,7 +3220,9 @@ def _generate_append_nodes_with_ai(
         "y genera **6 a 8 `eval_prompts` variados e integradores** mezclando los conceptos de sus `parent_ids`.\n"
         "5. DESTACADOS VISUALES EN `story_script`: En `theory`, marca entre 3 y 6 conceptos, reglas o palabras clave con `**negrita**`.\n"
         "6. CONTRATO ESTRICTO DE COBERTURA EXPLICACION <-> PREGUNTAS: En `theory`, el `story_script` DEBE explicar explicitamente "
-        "todos los conceptos, sintaxis, anotaciones y `rubric_points` evaluados en `eval_prompts` de ese nodo.\n"
+        "todos los conceptos, sintaxis, anotaciones y `rubric_points` evaluados en `eval_prompts` de ese nodo. "
+        "PROHIBIDO exigir en `eval_prompts` conceptos, reglas o sintaxis que no aparezcan en el `story_script` de ESTE nodo "
+        "(o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`).\n"
         f"7. Estilo de preguntas: {q_rule} Cada pregunta lleva 2 a 3 `rubric_points` verificables "
         "(2 a 3 en `theory`, 6 a 8 en `practice`).\n"
         f"{engine_extra}"
@@ -2980,8 +3354,23 @@ def _generate_append_nodes_with_ai(
                 }
             )
 
+        scope_warnings = _audit_and_guard_node_scope(
+            normalized_nodes,
+            engine_type=engine_type,
+            existing_node_stories=existing_node_stories,
+        )
+        if warnings_out is not None and scope_warnings:
+            warnings_out.extend(scope_warnings)
         return (normalized_nodes, comp.provider)
-    except (AiProviderError, ValueError, KeyError, json.JSONDecodeError):
+    except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        reason = _classify_ingest_error(exc)
+        logger.warning(
+            "Ingesta append fallo para %s (%s) — activando fallback local",
+            course_code,
+            reason,
+        )
+        if warnings_out is not None:
+            warnings_out.append(f"La generacion incremental con IA fallo ({reason}); se uso respaldo local.")
         fallback = _fallback_append_nodes_from_chunks(
             course_title=course_title,
             world_metaphor=world_metaphor,
@@ -3049,7 +3438,7 @@ def ingest_local_files(
         effective_lang = "en"
     elif engine_type == "code_lab":
         effective_engine = "code_lab"
-        effective_lang = detected_lang if detected_lang in ("java", "sql", "python", "c") else "java"
+        effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "java"
     elif engine_type == "concept_tree":
         effective_engine = "concept_tree"
         effective_lang = "text"
@@ -3068,7 +3457,7 @@ def ingest_local_files(
     existing_node_rows: list[sqlite3.Row] = []
     if existing_row is not None:
         existing_node_rows = conn.execute(
-            "SELECT id, title, block_label, branch FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
+            "SELECT id, title, block_label, branch, summary, story_script FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
             (existing_row["id"],),
         ).fetchall()
 
@@ -3083,14 +3472,21 @@ def ingest_local_files(
             max_chars=single_pass_chars,
         )
         real_course_id = str(existing_row["id"])
+        existing_lang = _infer_existing_course_language(conn, existing_row)
         if engine_type == "auto":
             if existing_row["engine_type"] == "language_studio":
                 effective_engine = "language_studio"
                 effective_lang = "en"
             elif existing_row["engine_type"] == "code_lab":
                 effective_engine = "code_lab"
-                if effective_lang not in ("java", "sql", "python", "c"):
+                if detected_lang in _CODE_LANGUAGES:
+                    effective_lang = detected_lang
+                elif existing_lang in _CODE_LANGUAGES:
+                    effective_lang = existing_lang
+                else:
                     effective_lang = "java"
+        elif effective_engine == "code_lab" and detected_lang not in _CODE_LANGUAGES and existing_lang in _CODE_LANGUAGES:
+            effective_lang = existing_lang
 
         existing_metaphor = ""
         if existing_row["pack_metadata_json"]:
@@ -3111,6 +3507,17 @@ def ingest_local_files(
             }
             for r in existing_node_rows
         ]
+        existing_node_stories = {
+            str(r["id"]): "\n".join(
+                [
+                    str(r["title"] or ""),
+                    str(r["summary"] or ""),
+                    str(r["story_script"] or ""),
+                ]
+            )
+            for r in existing_node_rows
+        }
+        append_warnings: list[str] = []
         new_nodes, provider_used = _generate_append_nodes_with_ai(
             course_code=clean_code,
             course_title=clean_title,
@@ -3123,11 +3530,13 @@ def ingest_local_files(
             engine_type=effective_engine,
             default_language=effective_lang,
             digest_text=digest_text,
+            existing_node_stories=existing_node_stories,
+            warnings_out=append_warnings,
         )
         added_count = append_nodes_to_course(conn, real_course_id, new_nodes)
         conn.execute(
-            "UPDATE courses SET engine_type = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-            (effective_engine, real_course_id),
+            "UPDATE courses SET engine_type = ?, dominant_language = COALESCE(dominant_language, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+            (effective_engine, effective_lang, real_course_id),
         )
         conn.commit()
         chunks_indexed = append_chunks_in_fts(conn, real_course_id, all_chunks)
@@ -3136,6 +3545,7 @@ def ingest_local_files(
             (real_course_id,),
         ).fetchone()
         total_node_count = int(total_nodes_row["cnt"]) if total_nodes_row else (len(existing_node_rows) + added_count)
+        append_fallback_used = provider_used == "local_fallback"
 
         return {
             "course_id": real_course_id,
@@ -3160,6 +3570,9 @@ def ingest_local_files(
             "coverage_warning": coverage_stats["coverage_warning"],
             "multi_pass": False,
             "batches_processed": 1,
+            "fallback_used": append_fallback_used,
+            "fallback_batches": [1] if append_fallback_used else [],
+            "warnings": append_warnings,
         }
 
     metaphor = (world_metaphor or "").strip() or f"Laboratorio central de {clean_title}"
@@ -3177,6 +3590,7 @@ def ingest_local_files(
         else []
     )
 
+    ingest_warnings: list[str] = []
     if len(batches) >= 2:
         nodes, provider_used, coverage_stats = _generate_multipass_nodes_with_ai(
             course_code=clean_code,
@@ -3191,6 +3605,9 @@ def ingest_local_files(
         )
         multi_pass = True
         batches_processed = len(batches)
+        fallback_batches = list(coverage_stats.get("fallback_batches") or [])
+        fallback_used = bool(coverage_stats.get("fallback_used") or provider_used in ("local_fallback", "partial_fallback"))
+        ingest_warnings = list(coverage_stats.get("warnings") or [])
     else:
         digest_text, coverage_stats = _sample_chunks_with_stats(
             all_chunks,
@@ -3208,9 +3625,12 @@ def ingest_local_files(
             engine_type=effective_engine,
             default_language=effective_lang,
             digest_text=digest_text,
+            warnings_out=ingest_warnings,
         )
         multi_pass = False
         batches_processed = 1
+        fallback_used = provider_used == "local_fallback"
+        fallback_batches = [1] if fallback_used else []
 
     year_now = datetime.now(UTC).year
     pack_obj = CoursePack(
@@ -3233,11 +3653,11 @@ def ingest_local_files(
         nodes=nodes,
     )
 
-    installed_id = install_pack(conn, pack_obj.model_dump())
-    # Marcar source_type='local' conservando status='active' y engine_type
+    installed_id = install_pack(conn, pack_obj.model_dump(), reset_existing=True)
+    # Marcar source_type='local' conservando status='active', engine_type y dominant_language
     conn.execute(
-        "UPDATE courses SET source_type = 'local', status = 'active', engine_type = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-        (effective_engine, installed_id),
+        "UPDATE courses SET source_type = 'local', status = 'active', engine_type = ?, dominant_language = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+        (effective_engine, effective_lang, installed_id),
     )
     chunks_indexed = index_chunks_in_fts(conn, installed_id, all_chunks)
 
@@ -3264,6 +3684,9 @@ def ingest_local_files(
         "coverage_warning": coverage_stats["coverage_warning"],
         "multi_pass": multi_pass,
         "batches_processed": batches_processed,
+        "fallback_used": fallback_used,
+        "fallback_batches": fallback_batches,
+        "warnings": ingest_warnings,
     }
 
 

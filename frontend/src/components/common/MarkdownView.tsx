@@ -31,14 +31,28 @@ function preprocessNodeLinks(raw: string): string {
 function inferCodeLanguage(rawLang: string | null, code: string): string {
   if (rawLang) {
     const low = rawLang.trim().toLowerCase()
-    if (low === 'java' || low === 'sql' || low === 'python' || low === 'py' || low === 'c' || low === 'cpp' || low === 'c++') {
-      return low === 'py' ? 'python' : low
+    if (
+      low === 'java' ||
+      low === 'sql' ||
+      low === 'python' ||
+      low === 'py' ||
+      low === 'c' ||
+      low === 'cpp' ||
+      low === 'c++' ||
+      low === 'r' ||
+      low === 'rlang' ||
+      low === 'r-lang'
+    ) {
+      if (low === 'py') return 'python'
+      if (low === 'rlang' || low === 'r-lang') return 'r'
+      return low
     }
     return low
   }
   if (/\b(?:public\s+class|System\.out\.|@Override|try\s*\{|catch\s*\()\b/.test(code)) return 'java'
   if (/\b(?:SELECT\s+.+\s+FROM|CREATE\s+TABLE|GROUP\s+BY)\b/i.test(code)) return 'sql'
   if (/\b(?:def\s+\w+\(|import\s+\w+|elif\s+)\b/.test(code)) return 'python'
+  if (/(?:\s<-\s|\b(?:ggplot|data\.frame|rnorm|pnorm|dnorm|summary|read\.csv)\s*\(|%>%)/.test(code)) return 'r'
   return 'text'
 }
 

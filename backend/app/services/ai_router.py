@@ -1954,7 +1954,7 @@ def build_prompt_reviews_and_routing(
                     corrected_solution = ref_interactive_sol
                 elif r_points:
                     if ct in ("debug", "implement"):
-                        comment_prefix = "--" if lang == "sql" else ("#" if lang == "python" else "//")
+                        comment_prefix = "--" if lang == "sql" else ("#" if lang in ("python", "r") else "//")
                         corrected_solution = "\n".join(
                             [f"{comment_prefix} Solución de referencia ({node_title}):"]
                             + [f"{comment_prefix} {i + 1}. {pt}" for i, pt in enumerate(r_points)]
@@ -2048,10 +2048,10 @@ def evaluate_with_ai(
         senior_dev_rules = (
             "\nMODO PROFESOR DE INGLES (`language_studio`):\n"
             "- Evalua las respuestas del estudiante como un profesor universitario de ingles exigente y bilingue.\n"
-            "- Revisa gramatica real en ingles (conjugacion `verb to be`, `-s/-es` de 3a persona singular en Present Simple, "
-            "uso correcto de auxiliares `do/does` y `don't/doesn't` sin duplicar `-s` en el verbo base, concordancia "
-            "`there is / there are`, `quantifiers` como `some/any/much/many/a lot of`, orden Sujeto + Verbo + Complemento "
-            "sin omitir pronombres sujeto), uso preciso del vocabulario del nodo y claridad comunicativa.\n"
+            "- Revisa UNICAMENTE las reglas gramaticales y el vocabulario efectivamente ensenados en `reference_story` "
+            "y pedidos en `rubric_points` (aplica solo los criterios pertinentes al tema del nodo, p.ej. concordancia "
+            "basica o la estructura foco de esta unidad; PROHIBIDO exigir o penalizar reglas ajenas como `quantifiers`, "
+            "contables/incontables, `there is/are` o tiempos verbales que NO aparezcan en `reference_story`).\n"
             "- En `fill_blank`, `translate` y `speaking_prompt`, exige que la respuesta este escrita en ingles correcto "
             "(si responde solo en espanol cuando se pedia ingles, califica bajo).\n"
             "- MECANICAS INTERACTIVAS (usa `interaction_data` como referencia exacta):\n"
@@ -2070,7 +2070,7 @@ def evaluate_with_ai(
             "y entrega una respuesta modelo natural y completa en ingles en `corrected_solution` cuando haya mejoras o errores.\n"
             "- Escribe `diagnosis`, `imprecisions`, `routing_suggestion` y `re_explanation` en espanol claro con los ejemplos "
             "puntuales corregidos en ingles.\n"
-            "- PROHIBIDO ABSOLUTO incluir bloques de codigo de programacion (`java`, `python`, `sql`, `c`, `String`, etc.) "
+            "- PROHIBIDO ABSOLUTO incluir bloques de codigo de programacion (`java`, `python`, `sql`, `c`, `r`, `String`, etc.) "
             "en `re_explanation`, `code_fixes` o `corrected_solution`.\n"
             "- COHERENCIA RUBRICA <-> ESTADO Y CREDITO PARCIAL JUSTO: Si un criterio NO se cumplio, NO lo pongas en "
             "`covered_points` (nunca devuelvas `status: \"failed\"` si marcaste todos los criterios de esa pregunta en "
@@ -2081,9 +2081,10 @@ def evaluate_with_ai(
         senior_dev_rules = (
             "\nMODO SENIOR DEV / PROFESOR EXIGENTE DE CODIGO (`code_lab`):\n"
             "- Evalua el codigo y las trazas del estudiante como un Senior Developer y profesor universitario riguroso.\n"
-            "- Revisa logica, tipos, sintaxis clave (`extends`/`implements`, `super()`, `@Override`, encapsulamiento, "
-            "manejo de excepciones `try/catch/throws`, `null`/casos borde, mutacion de colecciones o consultas SQL "
-            "`JOIN`, `GROUP BY`, `HAVING`).\n"
+            "- Aplica UNICAMENTE los criterios de logica, tipos, sintaxis y casos borde pertinentes al tema cubierto en "
+            "`reference_story`, al lenguaje de cada pregunta y a sus `rubric_points` — PROHIBIDO exigir o penalizar "
+            "construcciones avanzadas o ajenas al nodo (p.ej. `JOIN`, `GROUP BY`, `HAVING`, `try/catch/throws`, "
+            "`extends`/`implements`, `@Override` o validaciones de borde que `reference_story` no haya ensenado ni pedido).\n"
             "- En desafios `debug` o `implement`, compara `student_answer` contra `starter_code`: si el estudiante "
             "dejo el `starter_code` sin corregir el bug o con el `TODO` vacio, NO otorgues esos puntos y califica bajo.\n"
             "- En `imprecisions`, señala explicitamente QUE LINEA, condicion, firma o detalle tecnico falla.\n"
@@ -2094,7 +2095,7 @@ def evaluate_with_ai(
             "'Sin esto ocurre...'), y ademas `corrected_solution` con la solucion limpia completa solo si "
             "`status != \"passed\"` (o si hubo imprecisiones).\n"
             "- Si `score < 7.0`, en `re_explanation` incluye una explicacion directa del fallo acompañada de un "
-            "bloque de codigo Markdown limpio (ej. ```java ... ``` o ```sql ... ```) mostrando la correccion o guia.\n"
+            "bloque de codigo Markdown limpio (en el mismo lenguaje de la pregunta) mostrando la correccion o guia.\n"
         )
 
     json_example = (
@@ -2150,6 +2151,10 @@ def evaluate_with_ai(
     system_prompt = (
         "Eres el Evaluador Socratico de Brotal. Evaluas respuestas a ciegas de un estudiante universitario "
         "con rigor del 1.0 al 10.0 (7.0 o mas aprueba). No regales puntos si la respuesta es vaga o vacia.\n"
+        "REGLA DE ALCANCE ESTRICTO (INNEGOCIABLE):\n"
+        "- Evalua UNICAMENTE conceptos, reglas, vocabulario y sintaxis cubiertos en `reference_story` y `rubric_points`.\n"
+        "- PROHIBIDO penalizar, descontar puntos o exigir temas, casos borde, construcciones de codigo o gramatica "
+        "ausentes en `reference_story`.\n"
         "REGLA DE CONSISTENCIA 10/10: Si pones una nota menor a 10.0, DEBES incluir al menos una observación "
         "concreta en `imprecisions` explicando qué faltó o qué se puede mejorar para llegar a 10.0. "
         "Nunca descuentes puntos sin explicar por qué.\n"
@@ -2167,7 +2172,7 @@ def evaluate_with_ai(
         {
             "node_title": node_title,
             "engine_type": engine_type,
-            "reference_story": story_script[:2000],
+            "reference_story": story_script[:12000],
             "evaluation_items": rubric_spec,
         },
         ensure_ascii=False,
@@ -2217,7 +2222,7 @@ def evaluate_with_ai(
     if has_language_challenge and re_exp_raw:
         # Eliminar cualquier bloque de codigo de programacion que el LLM haya colado en ingles
         re_exp_raw = re.sub(
-            r"```(?:java|python|py|sql|c|cpp|c\+\+|js|javascript|ts|typescript)\b[\s\S]*?```",
+            r"```(?:java|python|py|sql|c|cpp|c\+\+|js|javascript|ts|typescript|r)\b[\s\S]*?```",
             "",
             re_exp_raw,
             flags=re.IGNORECASE,
@@ -2326,10 +2331,21 @@ def question_style_instruction(question_style: str, world_metaphor: str) -> str:
 
 
 def _fallback_story_code_block(node_title: str, language: str = "java") -> str:
-    lang = language if language in ("java", "sql", "python", "c") else "java"
+    lang = language if language in ("java", "sql", "python", "c", "r") else "java"
     clean_cls = re.sub(r"[^a-zA-Z0-9]", "", node_title.title())[:16] or "EjemploNodo"
     if not clean_cls[0].isalpha():
         clean_cls = f"Nodo{clean_cls}"
+    if lang == "r":
+        return (
+            "```r\n"
+            f"# Ejemplo aplicado: {node_title}\n"
+            "set.seed(42)\n"
+            "muestra <- rnorm(30, mean = 10, sd = 2)\n"
+            "datos <- data.frame(id = seq_along(muestra), valor = muestra)\n"
+            "resumen <- summary(datos$valor)\n"
+            "mean(datos$valor, na.rm = TRUE)\n"
+            "```"
+        )
     if lang == "sql":
         return (
             "```sql\n"
@@ -2443,7 +2459,7 @@ def regenerate_story_with_ai(
             (
                 str(q.get("language")).strip().lower()
                 for q in eval_prompts
-                if str(q.get("language") or "").strip().lower() in ("java", "sql", "python", "c")
+                if str(q.get("language") or "").strip().lower() in ("java", "sql", "python", "c", "r")
             ),
             "java" if is_code_lab else "text",
         )
@@ -2618,7 +2634,7 @@ def _alternate_starter_code(
     idx: int = 1,
 ) -> str:
     """Genera un starter_code alternativo distinto al anterior para regeneracion en code_lab."""
-    lang = language if language in ("java", "sql", "python", "c") else "java"
+    lang = language if language in ("java", "sql", "python", "c", "r") else "java"
     clean_cls = re.sub(r"[^a-zA-Z0-9]", "", node_title.title())[:16] or f"Reto{idx}"
     if not clean_cls[0].isalpha():
         clean_cls = f"Nodo{clean_cls}"
@@ -2710,6 +2726,42 @@ def _alternate_starter_code(
         )
         return sql_B if (prev_starter and "Variante A" in prev_starter) else sql_A
 
+    if lang == "r":
+        if challenge_type == "implement":
+            r_impl_a = "# Implementa tu solución en R aquí"
+            r_impl_b = f"# Implementa tu solución en R para: {node_title}"
+            return r_impl_b if (prev_starter and prev_starter.strip() == r_impl_a) else r_impl_a
+        if challenge_type == "debug":
+            r_dbg_a = (
+                f"# Variante A (Debugging R): {node_title}\n"
+                "valores <- c(12, 15, NA, 18, 21)\n"
+                "# BUG: sin na.rm = TRUE, mean() y sd() devuelven NA\n"
+                "promedio <- mean(valores)\n"
+                "desv <- sd(valores)\n"
+                "c(media = promedio, sd = desv)"
+            )
+            r_dbg_b = (
+                f"# Variante B (Debugging R): {node_title}\n"
+                "df <- data.frame(grupo = c('A', 'A', 'B', 'B'), x = c(4, 6, 10, NA))\n"
+                "# BUG: filtro por igualdad con NA y agregacion sin omitir NA\n"
+                "solo_validos <- df[df$x != NA, ]\n"
+                "mean(solo_validos$x)"
+            )
+            return r_dbg_b if (prev_starter and "Variante A" in prev_starter) else r_dbg_a
+        r_tr_a = (
+            f"# Variante A (Traza R): {node_title}\n"
+            "x <- c(2, 4, 6, 8)\n"
+            "y <- ifelse(x > 4, x / 2, x * 2)\n"
+            "c(suma = sum(y), media = mean(y))"
+        )
+        r_tr_b = (
+            f"# Variante B (Traza R): {node_title}\n"
+            "df <- data.frame(a = c(1, 2, 3), b = c(10, 20, 30))\n"
+            "df$c <- df$a + df$b\n"
+            "summary(df$c)[c('Min.', 'Mean', 'Max.')]"
+        )
+        return r_tr_b if (prev_starter and "Variante A" in prev_starter) else r_tr_a
+
     pool = variants_java.get(challenge_type, variants_java["implement"])
     if prev_starter and prev_starter.strip() == pool[0].strip():
         return pool[1]
@@ -2773,7 +2825,7 @@ def regenerate_questions_with_ai(
             (
                 str(p.get("language"))
                 for p in source_prompts
-                if str(p.get("language") or "") in ("java", "sql", "python", "c")
+                if str(p.get("language") or "") in ("java", "sql", "python", "c", "r")
             ),
             "java" if is_code_lab else "text",
         )
@@ -2808,6 +2860,15 @@ def regenerate_questions_with_ai(
             "   - Prohibido numerar `question` (sin '1. ', '5. ') y prohibido repetir preguntas con el mismo texto.\n"
         )
     elif is_code_lab:
+        comment_hint = (
+            "-- Implementa tu consulta SQL aquí"
+            if inferred_lang == "sql"
+            else (
+                f"# Implementa tu solución en {inferred_lang.upper()} aquí"
+                if inferred_lang in ("python", "r")
+                else f"// Implementa tu solución en {inferred_lang.upper()} aquí"
+            )
+        )
         code_lab_regen_rule = (
             f"\n5. MODO `code_lab` ACTIVO (lenguaje `{inferred_lang}`): Manten o varia los tipos de reto "
             "(`\"challenge_type\": \"debug\" | \"implement\" | \"trace\" | \"concept\"`, "
@@ -2816,33 +2877,36 @@ def regenerate_questions_with_ai(
             "SIEMPRE formateado en multiples lineas con `\\n` e indentacion limpia de 2/4 espacios (NUNCA todo en una sola linea).\n"
             "   - PROHIBIDO DUPLICAR CODIGO EN `question`: Cuando exista `starter_code` (`debug` o `trace`), "
             "`question` NUNCA debe repetir ni incluir el codigo (solo debe indicar la tarea: que bug corregir o que trazar).\n"
-            "   - `implement` en nodos basicos/intermedios (clases, constructores, arreglos, herencia basica, "
-            "excepciones basicas): `starter_code` DEBE ir vacio (`\"\"`) o solo un comentario de 1 linea "
-            "(`// Implementa tu solución en Java aquí`) — PROHIBIDO regalar el esqueleto resuelto de la clase/metodos con `// TODO`.\n"
-            "   - `implement` en nodos avanzados (patrones de diseno, Swing/MVC, integraciones): solo puede incluir "
-            "clases/interfaces auxiliares de contexto que el estudiante usara, NUNCA el esqueleto ya resuelto del metodo "
-            "o clase que debe construir.\n"
+            "   - `implement` en nodos basicos/intermedios: `starter_code` DEBE ir vacio (`\"\"`) o solo un comentario de 1 linea "
+            f"(`{comment_hint}`) — PROHIBIDO regalar el esqueleto resuelto de la funcion/clase/script con `TODO`.\n"
+            "   - `implement` en nodos avanzados (patrones de diseno, arquitecturas, pipelines): solo puede incluir "
+            "estructuras auxiliares de contexto que el estudiante usara, NUNCA el esqueleto ya resuelto del metodo "
+            "o funcion que debe construir.\n"
         )
 
     if is_practice:
         difficulty_regen_rule = (
             f"\n6. MODO TALLER / SIMULACRO (`branch: \"practice\"`, nivel {diff_lvl}/3): Genera ENTRE 6 Y 8 EJERCICIOS VARIADOS E INTEGRADORES "
-            "(ids `q1`..`q8`) mezclando distintos tipos de reto y elevando la exigencia para nivel "
-            f"{diff_lvl}/3 (menos pistas, casos borde y combinaciones reales).\n"
+            "(ids `q1`..`q8`) mezclando distintos tipos de reto y elevando la exigencia de transferencia/razonamiento para nivel "
+            f"{diff_lvl}/3 (menos pistas y combinaciones reales), PERO sin introducir conceptos, reglas ni sintaxis que no esten en `story_script`.\n"
         )
     elif diff_lvl == 0:
         difficulty_regen_rule = (
-            "\n6. ESCALERA DE MAESTRIA — NIVEL 0/3 (Base): Genera entre 2 y 3 preguntas claras de comprension directa.\n"
+            "\n6. ESCALERA DE MAESTRIA — NIVEL 0/3 (Base): Genera entre 2 y 3 preguntas claras de comprension directa "
+            "estrictamente sobre los conceptos presentes en `story_script`.\n"
         )
     elif diff_lvl == 1:
         difficulty_regen_rule = (
             "\n6. ESCALERA DE MAESTRIA — NIVEL 1/3 (Aplicado): Genera entre 3 y 4 preguntas NUEVAS aplicadas "
-            "(ids `q1`..`q4`) en otros contextos/ejemplos y con menos pistas que las anteriores.\n"
+            "(ids `q1`..`q4`) cambiando el escenario/transferencia y reduciendo pistas, PERO estrictamente dentro de los "
+            "conceptos, reglas y sintaxis que SI aparecen en `story_script` (PROHIBIDO agregar temas o sintaxis no ensenados).\n"
         )
     else:
         difficulty_regen_rule = (
             "\n6. ESCALERA DE MAESTRIA — NIVEL 2/3+ (Examen sin red): Genera entre 4 y 5 preguntas NUEVAS exigentes "
-            "(ids `q1`..`q5`) con trampas tipicas, casos borde y produccion libre sin pistas.\n"
+            "(ids `q1`..`q5`) con mayor exigencia de razonamiento, transferencia y produccion libre sin pistas, PERO "
+            "UNICAMENTE sobre los conceptos, reglas y sintaxis presentes en `story_script` (PROHIBIDO introducir "
+            "gramatica, temas o sintaxis ausentes en `story_script`).\n"
         )
 
     def _build_extra_fallback_source(n_idx: int) -> dict[str, Any]:
@@ -2896,13 +2960,15 @@ def regenerate_questions_with_ai(
             + f"{q_rule}\n"
             "REGLAS OBLIGATORIAS:\n"
             + (
-                f"1. Genera entre {target_min} y {target_max} items con `id` correlativo (`q1`..`q{target_max}`), cada uno con 2 a 3 `rubric_points` verificables.\n"
+                f"1. Genera entre {target_min} y {target_max} items con `id` correlativo (`q1`..`q{target_max}`), cada uno con 2 a 3 `rubric_points` verificables estrictamente anclados al contenido de `story_script`.\n"
                 if expand_mode
                 else "1. Conserva los mismos `id` y los mismos `rubric_points` de cada item.\n"
             )
             + "2. Cambia por completo la formulacion de cada `question` respetando el estilo solicitado.\n"
-            "3. CONTRATO ESTRICTO DE COBERTURA: PROHIBIDO exigir en las preguntas o en el codigo anotaciones, clases, "
-            "sintaxis o conceptos que NO esten presentes y explicados en `story_script` ni en `node_summary`.\n"
+            "3. CONTRATO ESTRICTO DE COBERTURA Y ALCANCE: Aunque suba el nivel de dificultad (1/3, 2/3 o practice), "
+            "cambia el escenario/transferencia y la exigencia de razonamiento PERO queda PROHIBIDO introducir en "
+            "`question`, `rubric_points` o `starter_code` conceptos, reglas gramaticales, anotaciones, clases o sintaxis "
+            "que NO esten explicitamente presentes y explicados en `story_script`.\n"
             "4. Responde UNICAMENTE un objeto JSON valido con la clave `eval_prompts`:\n"
             '{"eval_prompts": [{"id": "q1", "question": "Nueva pregunta...", "rubric_points": ["..."], '
             '"challenge_type": "concept", "language": "text", "starter_code": null}]}'
@@ -2920,7 +2986,7 @@ def regenerate_questions_with_ai(
                 "world_metaphor": metaphor_hint,
                 "node_title": node_title,
                 "node_summary": node_summary,
-                "story_script": story_script[:1500],
+                "story_script": story_script[:12000],
                 "current_eval_prompts": source_prompts,
             },
             ensure_ascii=False,
@@ -3019,9 +3085,11 @@ def regenerate_questions_with_ai(
             lang = str(ai_item.get("language") or orig.get("language") or inferred_lang).strip().lower()
             if lang in ("english", "eng", "en-us", "en-gb", "en-au"):
                 lang = "en"
+            elif lang in ("rlang", "r-lang", "rstudio"):
+                lang = "r"
             if ct in LANGUAGE_CHALLENGE_TYPES or is_language_studio:
                 lang = "en"
-            elif lang not in ("java", "sql", "python", "c", "en", "text"):
+            elif lang not in ("java", "sql", "python", "c", "r", "en", "text"):
                 lang = inferred_lang
 
             starter: str | None = None
@@ -3129,9 +3197,11 @@ def regenerate_questions_with_ai(
             if ct not in ALL_VALID_CHALLENGE_TYPES:
                 ct = "concept"
             lang = str(orig.get("language") or inferred_lang).strip().lower()
+            if lang in ("rlang", "r-lang", "rstudio"):
+                lang = "r"
             if ct in LANGUAGE_CHALLENGE_TYPES or is_language_studio:
                 lang = "en"
-            elif lang not in ("java", "sql", "python", "c", "en", "text"):
+            elif lang not in ("java", "sql", "python", "c", "r", "en", "text"):
                 lang = inferred_lang
 
             raw_fb_idata: dict[str, Any] | None = None
@@ -3958,7 +4028,7 @@ def generate_day_check_with_ai(
             "id": str(n["id"]),
             "title": str(n["title"]),
             "summary": str(n.get("summary") or "")[:240],
-            "story_script": str(n.get("story_script") or "")[:500],
+            "story_script": str(n.get("story_script") or "")[:2000],
             "rubric_points": [
                 str(pt)
                 for p in (n.get("eval_prompts") or [])
@@ -3978,7 +4048,10 @@ def generate_day_check_with_ai(
             "\"node_title\": \"...\", \"question\": \"...\", \"challenge_type\": \"concept\", \"rubric_points\": [\"...\", \"...\"]}]}\n"
             "2. Cada `node_id` DEBE existir exactamente en `nodes`.\n"
             "3. Las preguntas deben mezclar aplicación práctica, detección de errores típicos y conexión entre nodos del día (sin regalar respuestas).\n"
-            "4. Cada pregunta debe tener 2 a 3 `rubric_points` claros y verificables."
+            "4. Cada pregunta debe tener 2 a 3 `rubric_points` claros y verificables.\n"
+            "5. ALCANCE ESTRICTO: Formula preguntas y `rubric_points` ÚNICAMENTE sobre los conceptos, reglas, vocabulario y sintaxis "
+            "efectivamente enseñados en `story_script`, `summary` y `rubric_points` de los `nodes` recibidos; PROHIBIDO preguntar "
+            "por temas, gramática o sintaxis no cubiertos en esos nodos."
         )
         user_payload = {
             "course_title": course_title,
@@ -4095,7 +4168,9 @@ def evaluate_day_check_with_ai(
             "\"weak_nodes\": [{\"node_id\": \"...\", \"title\": \"...\", \"reason\": \"...\", \"suggested_minutes\": 15}], "
             "\"recommend_extra_round\": true}\n"
             "2. Incluye en `weak_nodes` únicamente los nodos donde el estudiante mostró vacíos, imprecisiones o respuestas vacías.\n"
-            "3. Si `score >= 7.0`, pon `recommend_extra_round: true` y en `summary` da una recomendación concreta para seguir puliendo si le queda tiempo hoy."
+            "3. Si `score >= 7.0`, pon `recommend_extra_round: true` y en `summary` da una recomendación concreta para seguir puliendo si le queda tiempo hoy.\n"
+            "4. ALCANCE ESTRICTO: Evalúa cada respuesta ÚNICAMENTE contra el `reference_story` y los `rubric_points` de ese nodo; "
+            "PROHIBIDO penalizar conceptos, casos borde, gramática o sintaxis que no aparezcan en `reference_story`."
         )
         qa_pairs = [
             {
@@ -4103,6 +4178,9 @@ def evaluate_day_check_with_ai(
                 "node_id": str(q["node_id"]),
                 "node_title": str(q["node_title"]),
                 "question": str(q["question"]),
+                "reference_story": str(
+                    (nodes_by_id.get(str(q["node_id"])) or {}).get("story_script") or ""
+                )[:2500],
                 "rubric_points": list(q.get("rubric_points") or []),
                 "student_answer": str(answers_by_prompt.get(str(q["id"]), "")),
             }
@@ -4250,7 +4328,7 @@ _STORYBOARD_VARIANTS = (
     "data_structure",
     "sql_pipeline",
 )
-_STORYBOARD_LANGUAGES = ("java", "python", "c", "sql")
+_STORYBOARD_LANGUAGES = ("java", "python", "c", "sql", "r")
 _SQL_PIPELINE_STAGES = ["FROM/JOIN", "WHERE", "GROUP BY", "HAVING", "SELECT", "ORDER BY"]
 
 
@@ -4276,7 +4354,7 @@ def _detect_storyboard_language_and_variant(
 
     fence_langs = [
         m.group(1).lower()
-        for m in re.finditer(r"```\s*(java|python|py|c|sql)\b", raw_story, flags=re.IGNORECASE)
+        for m in re.finditer(r"```\s*(java|python|py|c|sql|r|rlang)\b", raw_story, flags=re.IGNORECASE)
     ]
 
     sql_clause_patterns = (
@@ -4319,6 +4397,14 @@ def _detect_storyboard_language_and_variant(
         or re.search(r"\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:", raw_story)
     ):
         language = "python"
+    elif (
+        "r" in fence_langs
+        or "rlang" in fence_langs
+        or re.search(r"\b(?:ggplot|data\.frame|rnorm|pnorm|dnorm|read\.csv)\s*\(", raw_story)
+        or re.search(r"\s<-\s", raw_story)
+        or re.search(r"\b(?:rstudio|lenguaje\s+r|con\s+r)\b", norm_full)
+    ):
+        language = "r"
     elif (
         "c" in fence_langs
         or re.search(r"#include\s*<", raw_story)
@@ -7673,6 +7759,11 @@ def _build_fallback_code_morph_pair(
         return (
             "SELECT carrera, COUNT(*)\nFROM alumnos\nWHERE COUNT(*) > 2\nGROUP BY carrera;",
             "SELECT carrera, COUNT(*) AS total\nFROM alumnos\nGROUP BY carrera\nHAVING COUNT(*) > 2;",
+        )
+    if lang == "r":
+        return (
+            "valores <- c(10, NA, 20)\nmean(valores)",
+            "valores <- c(10, NA, 20)\nmean(valores, na.rm = TRUE)",
         )
     if lang == "python":
         return (

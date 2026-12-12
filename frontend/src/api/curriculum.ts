@@ -236,6 +236,9 @@ export interface IngestLocalResponse {
   coverage_warning?: string | null
   multi_pass?: boolean
   batches_processed?: number
+  fallback_used?: boolean
+  fallback_batches?: number[]
+  warnings?: string[]
 }
 
 /** POST /api/v1/courses/ingest-local (multipart/form-data) */

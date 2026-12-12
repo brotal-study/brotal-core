@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS courses (
   course_code       TEXT,                         -- ej. "INF2324"
   title             TEXT NOT NULL,
   engine_type       TEXT NOT NULL DEFAULT 'concept_tree',
+  dominant_language TEXT,                         -- ej. "java" | "sql" | "python" | "c" | "r" | "en" | "text"
   status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'passed', 'archived')),
   source_type       TEXT NOT NULL DEFAULT 'local'   CHECK (source_type IN ('pack', 'local')),
   pack_version      TEXT,
