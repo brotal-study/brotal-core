@@ -28,6 +28,15 @@ from app.config import (
     get_secret,
 )
 from app.services.evaluator import evaluate_rubric
+from app.services.math_verifier import (
+    normalize_eval_prompt_latex,
+    normalize_latex_delimiters,
+    parse_numeric_expression,
+    safe_math_tolerances,
+    sanitize_math_unit,
+    verify_math_error_answer,
+    verify_numeric_answer,
+)
 from app.services.tts import split_story_sentences
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -55,12 +64,18 @@ LANGUAGE_CHALLENGE_TYPES = (
     "speaking_prompt",
     *LANGUAGE_INTERACTIVE_CHALLENGE_TYPES,
 )
+MATH_CHALLENGE_TYPES = (
+    "numeric_solve",
+    "step_derivation",
+    "math_error",
+)
 ALL_VALID_CHALLENGE_TYPES = (
     "concept",
     "trace",
     "debug",
     "implement",
     *LANGUAGE_CHALLENGE_TYPES,
+    *MATH_CHALLENGE_TYPES,
 )
 
 _L1_ES_DISTRACTOR_PAIRS: dict[str, str] = {
@@ -469,6 +484,119 @@ def normalize_language_interaction_data(
             return None
         return {"question_es": question_es}
 
+    if ct in MATH_CHALLENGE_TYPES:
+        return normalize_math_interaction_data(ct, raw, node_title=node_title)
+
+    return raw if raw else None
+
+
+_CODE_IN_STEP_DERIVATION_RE = re.compile(
+    r"(?:"
+    r"<-"
+    r"|%>%"
+    r"|\b(?:pbinom|dbinom|qbinom|rbinom|dpois|ppois|qpois|rpois|pexp|dexp|qexp|rexp|rnorm|dnorm|pnorm|qnorm|runif|punif|dunif|data\.frame|ggplot|tibble|read\.csv|set\.seed|library|t\.test|chisq\.test|shapiro\.test|cor\.test)\s*\("
+    r"|\bdef\s+[a-zA-Z_]\w*\s*\("
+    r"|\bSELECT\s+.+\bFROM\b"
+    r"|(?:^|\s)SELECT\s+"
+    r"|\b(?:import\s+\w+|from\s+\w+\s+import|console\.log|System\.out|public\s+class)\b"
+    r")"
+)
+
+
+def looks_like_code_in_step_derivation(expected_latex: str) -> bool:
+    """Detecta si `expected_latex` en `step_derivation` es codigo de programacion (R/Python/SQL) en vez de LaTeX."""
+    raw = (expected_latex or "").strip()
+    if not raw:
+        return False
+    return bool(_CODE_IN_STEP_DERIVATION_RE.search(raw))
+
+
+def normalize_math_interaction_data(
+    challenge_type: str,
+    raw_interaction_data: Any,
+    *,
+    node_title: str = "",
+) -> dict[str, Any] | None:
+    """Normalizador defensivo de `interaction_data` para retos matematicos (`numeric_solve`, `step_derivation`, `math_error`)."""
+    ct = (challenge_type or "").strip().lower()
+    raw = raw_interaction_data if isinstance(raw_interaction_data, dict) else {}
+
+    if ct == "numeric_solve":
+        raw_exp = raw.get("expected_value")
+        expected_val: float | None = None
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+            expected_val = float(raw_exp)
+        elif isinstance(raw_exp, str) and raw_exp.strip():
+            expected_val = parse_numeric_expression(raw_exp)
+
+        tol_rel, tol_abs = safe_math_tolerances(
+            raw.get("tolerance_rel"),
+            raw.get("tolerance_abs"),
+            cap_rel_max=0.5,
+        )
+
+        out_num: dict[str, Any] = {
+            "tolerance_rel": tol_rel,
+            "tolerance_abs": tol_abs,
+            "requires_steps": bool(raw.get("requires_steps", True)),
+        }
+        if expected_val is not None:
+            out_num["expected_value"] = expected_val
+        unit = sanitize_math_unit(raw.get("unit"))
+        if unit:
+            out_num["unit"] = unit
+        return out_num
+
+    if ct == "step_derivation":
+        out_step: dict[str, Any] = {}
+        expected_latex = str(raw.get("expected_latex") or "").strip()
+        if expected_latex:
+            out_step["expected_latex"] = expected_latex
+        raw_vars = raw.get("variables")
+        if isinstance(raw_vars, list):
+            vars_clean = [str(v).strip() for v in raw_vars if str(v).strip()][:10]
+            if vars_clean:
+                out_step["variables"] = vars_clean
+        return out_step or None
+
+    if ct == "math_error":
+        raw_steps = raw.get("steps")
+        steps = (
+            [str(s).strip() for s in raw_steps if str(s).strip()]
+            if isinstance(raw_steps, list)
+            else []
+        )
+        used_fallback_steps = False
+        if len(steps) < 2:
+            used_fallback_steps = True
+            steps = [
+                f"Paso 1: Plantea la expresión base de {node_title or 'el problema'} con los datos dados.",
+                "Paso 2: Aplica la operación inversa incorrectamente al despejar el término principal.",
+                "Paso 3: Evalúa el resultado final arrastrando el error del paso anterior.",
+            ]
+        raw_err_idx = raw.get("error_step_index")
+        error_step_index: int | None
+        if used_fallback_steps:
+            error_step_index = 1
+        elif raw_err_idx is None or isinstance(raw_err_idx, bool):
+            error_step_index = None
+        else:
+            try:
+                parsed_idx = int(raw_err_idx)
+                error_step_index = parsed_idx if 0 <= parsed_idx < len(steps) else 1
+            except (TypeError, ValueError):
+                error_step_index = 1
+
+        out_me: dict[str, Any] = {
+            "steps": steps,
+            "error_step_index": error_step_index,
+            "allow_no_error": bool(raw.get("allow_no_error", True)),
+        }
+        correction_latex = str(raw.get("correction_latex") or "").strip()
+        if correction_latex:
+            out_me["correction_latex"] = correction_latex
+        return out_me
+
     return raw if raw else None
 
 
@@ -582,14 +710,14 @@ def sanitize_translate_question(question: str, *, idx: int = 0) -> str:
 
 
 def finalize_eval_prompts(prompts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Limpia numeracion en `question`, guarda `translate` y deduplica por id y por texto normalizado."""
+    """Limpia numeracion en `question`, normaliza delimitadores LaTeX, guarda `translate` y deduplica por id y texto."""
     out: list[dict[str, Any]] = []
     seen_text: set[str] = set()
     seen_ids: set[str] = set()
     for i, p in enumerate(prompts):
         if not isinstance(p, dict):
             continue
-        item = dict(p)
+        item = normalize_eval_prompt_latex(p)
         item["question"] = strip_question_numbering(str(item.get("question") or ""))
         if str(item.get("challenge_type") or "").lower() == "translate":
             item["question"] = sanitize_translate_question(item["question"], idx=i)
@@ -640,21 +768,248 @@ class AiCompletion:
     model: str
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+# Comandos LaTeX con barra simple que colisionan con escapes JSON validos (\b, \f, \n, \r, \t)
+_AMBIGUOUS_LATEX_ESCAPES_RE = re.compile(
+    r"^(?:"
+    r"(?:bar|beta|binom|begin|boxed|boldsymbol|bf|big|bigg|bmod|bullet|bot)(?![a-zA-Z])"
+    r"|(?:frac|forall|flat|fbox)(?![a-zA-Z])"
+    r"|text(?=\s*\{)|(?:textbf|textit|textrm|texttt|textsf|theta|times|tau|to|tilde|tfrac|tan|tanh|top|triangle|therefore)(?![a-zA-Z])"
+    r"|(?:rho|right|rightarrow|rangle|rceil|rfloor)(?![a-zA-Z])"
+    r"|(?:neq|nabla|nu|notin)(?![a-zA-Z])|not(?=[=<>\\])"
+    r")"
+)
+
+_CONTROL_CHAR_LATEX_RE = re.compile(
+    r"\x08(?=(?:ar|eta|inom|egin|oxed|oldsymbol|f|ig|igg|mod|ullet|ot)(?![a-zA-Z]))"
+    r"|\x0c(?=(?:rac|orall|lat|box)(?![a-zA-Z]))"
+    r"|\x09(?=(?:ext(?=\s*\{)|(?:extbf|extit|extrm|exttt|extsf|heta|imes|au|o|ilde|frac|an|anh|op|riangle|herefore)(?![a-zA-Z])))"
+    r"|\x0d(?=(?:ho|ight|ightarrow|angle|ceil|floor)(?![a-zA-Z]))"
+)
+_CONTROL_NEWLINE_LATEX_RE = re.compile(r"\x0a(?=(?:eq|abla|u|otin)(?![a-zA-Z]))")
+_CONTROL_CHAR_REPLACEMENT = {
+    "\x08": r"\b",
+    "\x0c": r"\f",
+    "\x09": r"\t",
+    "\x0d": r"\r",
+    "\x0a": r"\n",
+}
+_CODE_PROTECT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+_MATH_RECOVERY_SEGMENT_RE = re.compile(
+    r"(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([^\n]*?\\\)"
+    r"|(?<!\\)\$(?:\\.|[^$\\]|(?:\n(?=(?:eq|abla|u|otin)(?![a-zA-Z]))))+?(?<!\\)\$)"
+)
+
+
+def _repair_json_latex_escapes(raw_json: str) -> str:
+    """Repara backslashes LaTeX sueltos y comandos ambiguos dentro de strings JSON antes de `json.loads`."""
+    if "\\" not in raw_json:
+        return raw_json
+
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(raw_json)
+
+    while i < n:
+        ch = raw_json[i]
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = False
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+
+        # Dentro de string JSON y encontramos '\'
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+
+        nxt = raw_json[i + 1]
+        if nxt == "\\":
+            # Backslash ya escapado correctamente en JSON (ej. \\bar, \\frac, \\n): preservar intacto
+            out.append("\\\\")
+            i += 2
+            continue
+        if nxt in ('"', "/"):
+            out.append(raw_json[i : i + 2])
+            i += 2
+            continue
+        if nxt == "u":
+            hex_part = raw_json[i + 2 : i + 6]
+            if len(hex_part) == 4 and all(c in _HEX_CHARS for c in hex_part):
+                out.append(raw_json[i : i + 6])
+                i += 6
+                continue
+            # Secuencia tipo \underline / \uparrow invalida en JSON -> duplicar barra
+            out.append("\\\\")
+            i += 1
+            continue
+        if nxt in ("b", "f", "n", "r", "t"):
+            if _AMBIGUOUS_LATEX_ESCAPES_RE.match(raw_json[i + 1 : i + 20]):
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append(raw_json[i : i + 2])
+            i += 2
+            continue
+
+        # Cualquier otra secuencia (\sum, \sigma, \sqrt, \mu, \alpha, \left, \(, \[, \%, etc.) es invalida en JSON
+        out.append("\\\\")
+        i += 1
+
+    return "".join(out)
+
+
+def _recover_control_chars_in_math_text(text: str, *, bare_latex: bool = False) -> str:
+    """Defensa en profundidad: recupera restos \\x08ar, \\x0crac, \\x09ext, \\x0dho dentro de segmentos matematicos."""
+    if not text or not any(ctrl in text for ctrl in ("\x08", "\x0c", "\x09", "\x0d", "\x0a")):
+        return text
+
+    def _fix_segment(seg: str, *, include_newline: bool) -> str:
+        fixed = _CONTROL_CHAR_LATEX_RE.sub(lambda m: _CONTROL_CHAR_REPLACEMENT[m.group(0)], seg)
+        if include_newline:
+            fixed = _CONTROL_NEWLINE_LATEX_RE.sub(r"\n", fixed)
+        return fixed
+
+    if bare_latex:
+        return _fix_segment(text, include_newline=True)
+
+    code_parts = _CODE_PROTECT_RE.split(text)
+    out_parts: list[str] = []
+    for c_idx, c_part in enumerate(code_parts):
+        if c_idx % 2 == 1:
+            out_parts.append(c_part)
+            continue
+        math_parts = _MATH_RECOVERY_SEGMENT_RE.split(c_part)
+        rebuilt: list[str] = []
+        for m_idx, m_part in enumerate(math_parts):
+            if m_idx % 2 == 1:
+                is_inline = not m_part.startswith(("$$", r"\["))
+                rebuilt.append(_fix_segment(m_part, include_newline=is_inline))
+            else:
+                rebuilt.append(m_part)
+        out_parts.append("".join(rebuilt))
+    return "".join(out_parts)
+
+
+def _recover_corrupted_latex_in_obj(obj: Any, *, parent_key: str | None = None) -> Any:
+    """Recorre recursivamente el objeto JSON decodificado recuperando caracteres de control en LaTeX."""
+    if isinstance(obj, str):
+        return _recover_control_chars_in_math_text(
+            obj,
+            bare_latex=parent_key in ("expected_latex", "correction_latex"),
+        )
+    if isinstance(obj, list):
+        return [_recover_corrupted_latex_in_obj(el, parent_key=parent_key) for el in obj]
+    if isinstance(obj, dict):
+        return {k: _recover_corrupted_latex_in_obj(v, parent_key=str(k)) for k, v in obj.items()}
+    return obj
+
+
+def _extract_balanced_json_object(text: str) -> str | None:
+    """Extrae el primer objeto JSON `{...}` balanceado respetando strings y escapes (sin cortar por ``` internos)."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+        i += 1
+    return None
+
+
+def _extract_json_candidates(raw: str) -> list[str]:
+    """Genera candidatos ordenados del objeto JSON externo sin truncar por bloques ``` internos del string."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return []
+
+    candidates: list[str] = []
+
+    def _add(cand: str | None) -> None:
+        if cand:
+            s = cand.strip()
+            if s and s not in candidates:
+                candidates.append(s)
+
+    # 1. Fence externo anclado de inicio a fin (soporta bloques ```r internos sin cortar prematuramente)
+    outer_fence = re.match(r"^```(?:json)?\s*(\{[\s\S]*\})\s*```$", cleaned, flags=re.IGNORECASE)
+    if outer_fence:
+        _add(outer_fence.group(1))
+
+    # 2. Fence codicioso (para respuestas con prosa antes/despues del bloque ```json ... ```)
+    greedy_fence = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", cleaned, flags=re.IGNORECASE)
+    if greedy_fence:
+        _add(greedy_fence.group(1))
+
+    # 3. Objeto balanceado desde el primer '{' respetando comillas JSON
+    _add(_extract_balanced_json_object(cleaned))
+
+    # 4. Contenedor desde primer '{' hasta ultimo '}'
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        _add(cleaned[start : end + 1])
+
+    _add(cleaned)
+    return candidates
+
+
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Extrae el primer objeto JSON valido desde una respuesta LLM (con o sin fences markdown)."""
-    cleaned = raw.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
-    parsed = json.loads(cleaned)
-    if not isinstance(parsed, dict):
-        raise TypeError("Expected a JSON object from AI response")
-    return parsed
+    """Extrae el primer objeto JSON valido desde una respuesta LLM, reparando escapes LaTeX y fences internos."""
+    candidates = _extract_json_candidates(raw)
+    if not candidates:
+        raise json.JSONDecodeError("Empty JSON response", raw or "", 0)
+
+    last_err: Exception | None = None
+    for cand in candidates:
+        repaired = _repair_json_latex_escapes(cand)
+        for attempt in (repaired, cand) if repaired != cand else (cand,):
+            try:
+                parsed = json.loads(attempt)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+                continue
+            if not isinstance(parsed, dict):
+                last_err = TypeError("Expected a JSON object from AI response")
+                continue
+            return _recover_corrupted_latex_in_obj(parsed)
+
+    if last_err is not None:
+        raise last_err
+    raise TypeError("Expected a JSON object from AI response")
 
 
 def _sanitize_error_text(text: str, *secrets: str) -> str:
@@ -1310,6 +1665,31 @@ def _interactive_reference_solution(ct: str, interaction_data: dict[str, Any] | 
     if ct == "dictation":
         audio_text = str(interaction_data.get("audio_text") or "").strip()
         return audio_text or None
+    if ct == "numeric_solve":
+        exp_val = interaction_data.get("expected_value")
+        unit = str(interaction_data.get("unit") or "").strip()
+        if isinstance(exp_val, (int, float)) and not isinstance(exp_val, bool):
+            suffix = f" {unit}" if unit else ""
+            return f"Valor esperado: ${exp_val:g}${suffix}"
+        return None
+    if ct == "step_derivation":
+        exp_latex = str(interaction_data.get("expected_latex") or "").strip()
+        if exp_latex:
+            return f"$$\n{exp_latex}\n$$" if "$" not in exp_latex else exp_latex
+        return None
+    if ct == "math_error":
+        err_idx = interaction_data.get("error_step_index")
+        corr = str(interaction_data.get("correction_latex") or "").strip()
+        if err_idx is None:
+            return "Sin error: todos los pasos de la resolución son correctos."
+        try:
+            step_label = f"Paso {int(err_idx) + 1}"
+        except (TypeError, ValueError):
+            step_label = "Paso erróneo"
+        if corr:
+            corr_fmt = f"${corr}$" if "$" not in corr else corr
+            return f"Error en {step_label}. Corrección: {corr_fmt}"
+        return f"Error ubicado en {step_label}."
     return None
 
 
@@ -1800,6 +2180,213 @@ def evaluate_language_fallback_deterministic(
     }
 
 
+def evaluate_math_fallback_deterministic(
+    *,
+    node_title: str,
+    eval_prompts: list[dict[str, Any]],
+    answers_by_prompt: dict[str, str],
+) -> dict[str, Any]:
+    """Evaluador offline determinista para `math_lab` usando `math_verifier` (numeric_solve + math_error + rubrica)."""
+    covered_points: list[str] = []
+    imprecisions: list[str] = []
+    raw_reviews: list[dict[str, Any]] = []
+    prompt_ratios: list[float] = []
+
+    for idx, q in enumerate(eval_prompts):
+        qid = str(q.get("id") or f"q{idx + 1}")
+        ct = str(q.get("challenge_type") or "concept").strip().lower()
+        ans = (answers_by_prompt.get(qid) or "").strip()
+        idata = q.get("interaction_data") if isinstance(q.get("interaction_data"), dict) else {}
+        r_points = [str(p) for p in (q.get("rubric_points") or [])]
+        q_keys = [f"{qid}::{i}" for i in range(len(r_points))]
+
+        if ct == "numeric_solve" and isinstance(idata.get("expected_value"), (int, float)) and not isinstance(idata.get("expected_value"), bool):
+            tol_rel, tol_abs = safe_math_tolerances(
+                idata.get("tolerance_rel"),
+                idata.get("tolerance_abs"),
+                cap_rel_max=None,
+            )
+            unit = sanitize_math_unit(idata.get("unit"))
+            verdict = verify_numeric_answer(
+                ans,
+                float(idata["expected_value"]),
+                tolerance_rel=tol_rel,
+                tolerance_abs=tol_abs,
+                unit=unit,
+            )
+            unit_suffix = f" {unit}" if unit else ""
+            if verdict["is_close"]:
+                covered_points.extend(q_keys)
+                prompt_ratios.append(1.0)
+                raw_reviews.append(
+                    {
+                        "prompt_id": qid,
+                        "status": "passed",
+                        "diagnosis": (
+                            f"Resultado numérico verificado correctamente (${verdict['parsed_value']:g}${unit_suffix} "
+                            f"dentro de tolerancia respecto a ${verdict['expected_value']:g}${unit_suffix})."
+                        ),
+                        "code_fixes": [],
+                        "corrected_solution": None,
+                    }
+                )
+            else:
+                # Credito parcial si el estudiante escribio desarrollo relevante aunque erro el calculo
+                fb_items = evaluate_rubric([q], answers_by_prompt, None)
+                matched = [f"{it['prompt_id']}::{it['point_index']}" for it in fb_items if it["covered"]]
+                # No acreditar todos los puntos si fallo el valor numerico
+                if len(q_keys) > 1 and len(matched) >= len(q_keys):
+                    matched = matched[:-1]
+                elif len(q_keys) == 1:
+                    matched = []
+                covered_points.extend(matched)
+                p_ratio = (len(matched) / len(q_keys)) * 0.6 if q_keys else 0.0
+                prompt_ratios.append(p_ratio)
+                hint = str(verdict.get("error_hint") or "El resultado numérico no coincide con el esperado.")
+                imprecisions.append(hint)
+                raw_reviews.append(
+                    {
+                        "prompt_id": qid,
+                        "status": "partial" if matched else "failed",
+                        "diagnosis": f"Verificación numérica fallida: {hint}",
+                        "code_fixes": [
+                            {
+                                "broken_snippet": ans[:180] if ans else "(sin respuesta numérica)",
+                                "fixed_snippet": f"${verdict['expected_value']:g}${unit_suffix}",
+                                "why": hint,
+                            }
+                        ],
+                        "corrected_solution": f"Resultado esperado: ${verdict['expected_value']:g}${unit_suffix}.",
+                    }
+                )
+            continue
+
+        if ct == "math_error" and isinstance(idata.get("steps"), list) and idata.get("steps"):
+            verdict = verify_math_error_answer(ans, idata)
+            exp_idx = verdict["expected_error_step_index"]
+            exp_corr = verdict.get("expected_correction")
+            ref_sol = _interactive_reference_solution("math_error", idata)
+            if verdict["step_match"]:
+                needs_corr = exp_idx is not None
+                if not needs_corr or verdict["has_correction"]:
+                    covered_points.extend(q_keys)
+                    prompt_ratios.append(1.0)
+                    diag = (
+                        "Identificaste correctamente que la resolución no contenía errores."
+                        if exp_idx is None
+                        else f"Detectaste correctamente el error en el Paso {exp_idx + 1} y propusiste una corrección."
+                    )
+                    raw_reviews.append(
+                        {
+                            "prompt_id": qid,
+                            "status": "passed",
+                            "diagnosis": diag,
+                            "code_fixes": [],
+                            "corrected_solution": None,
+                        }
+                    )
+                else:
+                    half = q_keys[: max(1, len(q_keys) // 2)]
+                    covered_points.extend(half)
+                    prompt_ratios.append(0.5)
+                    msg = f"Identificaste el Paso {exp_idx + 1}, pero faltó escribir la corrección matemática."
+                    imprecisions.append(msg)
+                    raw_reviews.append(
+                        {
+                            "prompt_id": qid,
+                            "status": "partial",
+                            "diagnosis": msg,
+                            "code_fixes": [
+                                {
+                                    "broken_snippet": ans[:180] or f"Paso {exp_idx + 1} (sin corrección)",
+                                    "fixed_snippet": f"${exp_corr}$" if exp_corr and "$" not in exp_corr else (exp_corr or f"Corregir Paso {exp_idx + 1}"),
+                                    "why": "Debes explicitar la expresión corregida del paso erróneo.",
+                                }
+                            ],
+                            "corrected_solution": ref_sol,
+                        }
+                    )
+            else:
+                prompt_ratios.append(0.0)
+                hint = str(verdict.get("error_hint") or "No se identificó correctamente el paso erróneo.")
+                imprecisions.append(hint)
+                raw_reviews.append(
+                    {
+                        "prompt_id": qid,
+                        "status": "failed",
+                        "diagnosis": hint,
+                        "code_fixes": [
+                            {
+                                "broken_snippet": ans[:180] if ans else "(sin selección de paso)",
+                                "fixed_snippet": ref_sol or "Revisar paso a paso la derivación",
+                                "why": hint,
+                            }
+                        ],
+                        "corrected_solution": ref_sol,
+                    }
+                )
+            continue
+
+        # Fallback para step_derivation, concept o retos hibridos en el mismo nodo
+        fb_items = evaluate_rubric([q], answers_by_prompt, None)
+        matched_keys = [f"{it['prompt_id']}::{it['point_index']}" for it in fb_items if it["covered"]]
+        if (
+            not matched_keys
+            and ans
+            and ct == "step_derivation"
+            and len(ans) >= 18
+            and re.search(r"[=+\-*/^\\]", ans)
+        ):
+            # Si presento desarrollo matematico con simbolos/ecuaciones, dar credito parcial conservador offline
+            matched_keys = q_keys[: max(1, len(q_keys) // 2)]
+        covered_points.extend(matched_keys)
+        p_ratio = len(matched_keys) / len(q_keys) if q_keys else (1.0 if ans else 0.0)
+        prompt_ratios.append(p_ratio)
+        if p_ratio < 1.0:
+            missed = [r_points[i] for i, k in enumerate(q_keys) if k not in matched_keys]
+            if missed:
+                imprecisions.append(f"Refuerza en tu desarrollo: {missed[0]}.")
+
+    avg_ratio = sum(prompt_ratios) / len(prompt_ratios) if prompt_ratios else 0.0
+    score = round(max(1.0, min(10.0, 1.0 + 9.0 * avg_ratio)), 1)
+    if avg_ratio >= 0.99 and not imprecisions:
+        score = 10.0
+
+    re_explanation: str | None = None
+    if score < 7.0:
+        if imprecisions:
+            re_explanation = (
+                "Repasemos los cálculos y pasos clave antes de reintentar: "
+                + " ".join(imprecisions[:3])
+            )
+        else:
+            re_explanation = (
+                f"Repasa el ejemplo resuelto de {node_title}, verifica fórmulas, signos y unidades, y vuelve a intentarlo."
+            )
+
+    prompt_reviews, routing_suggestion = build_prompt_reviews_and_routing(
+        node_title=node_title,
+        eval_prompts=eval_prompts,
+        answers_by_prompt=answers_by_prompt,
+        covered_points=covered_points,
+        score=score,
+        imprecisions=imprecisions,
+        raw_prompt_reviews=raw_reviews,
+        raw_routing_suggestion=None,
+    )
+
+    return {
+        "score": score,
+        "covered_points": covered_points,
+        "imprecisions": imprecisions,
+        "re_explanation": re_explanation,
+        "prompt_reviews": prompt_reviews,
+        "routing_suggestion": routing_suggestion,
+        "provider": "local_fallback",
+        "model": "local-fallback",
+    }
+
+
 def build_prompt_reviews_and_routing(
     *,
     node_title: str,
@@ -1919,6 +2506,17 @@ def build_prompt_reviews_and_routing(
                     "why": f"Este cambio corrige la gramática/vocabulario requerido: {target_criterion}.",
                 }
             )
+        elif ct in MATH_CHALLENGE_TYPES and status != "passed" and not code_fixes:
+            sample_step = student_ans[:180] if student_ans else "(sin desarrollo registrado)"
+            target_criterion = missed_criteria[0] if missed_criteria else f"Aplicar el procedimiento correcto de {node_title}"
+            fixed_target = ref_interactive_sol or f"Ajustar desarrollo para cumplir: {target_criterion}"
+            code_fixes.append(
+                {
+                    "broken_snippet": sample_step,
+                    "fixed_snippet": fixed_target,
+                    "why": f"Este cambio corrige el paso o cálculo requerido: {target_criterion}.",
+                }
+            )
 
         raw_diag = str(raw_item.get("diagnosis") or "").strip()
         if raw_diag:
@@ -2011,6 +2609,7 @@ def evaluate_with_ai(
     has_code_challenge = engine_type == "code_lab"
     has_language_challenge = engine_type == "language_studio"
     has_interactive_language = False
+    has_math_challenge = engine_type == "math_lab"
 
     for q in eval_prompts:
         qid = str(q["id"])
@@ -2018,12 +2617,15 @@ def evaluate_with_ai(
         lang = str(q.get("language") or "text").strip().lower()
         starter = q.get("starter_code")
         interaction_data = q.get("interaction_data")
+        student_ans = answers_by_prompt.get(qid, "").strip()
         if ct in ("debug", "implement", "trace") or starter:
             has_code_challenge = True
         if ct in LANGUAGE_CHALLENGE_TYPES or lang == "en":
             has_language_challenge = True
         if ct in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES:
             has_interactive_language = True
+        if ct in MATH_CHALLENGE_TYPES:
+            has_math_challenge = True
         pts = []
         for idx, pt in enumerate(q.get("rubric_points", [])):
             key = f"{qid}::{idx}"
@@ -2034,14 +2636,39 @@ def evaluate_with_ai(
             "challenge_type": ct,
             "language": lang,
             "question": q.get("question", ""),
-            "student_answer": answers_by_prompt.get(qid, "").strip(),
+            "student_answer": student_ans,
             "rubric_points": pts,
         }
         if starter:
             item_spec["starter_code"] = str(starter)
         if isinstance(interaction_data, dict) and interaction_data:
             item_spec["interaction_data"] = interaction_data
+            if (
+                ct == "numeric_solve"
+                and isinstance(interaction_data.get("expected_value"), (int, float))
+                and not isinstance(interaction_data.get("expected_value"), bool)
+            ):
+                tol_rel, tol_abs = safe_math_tolerances(
+                    interaction_data.get("tolerance_rel"),
+                    interaction_data.get("tolerance_abs"),
+                    cap_rel_max=None,
+                )
+                item_spec["deterministic_verification"] = verify_numeric_answer(
+                    student_ans,
+                    float(interaction_data["expected_value"]),
+                    tolerance_rel=tol_rel,
+                    tolerance_abs=tol_abs,
+                    unit=sanitize_math_unit(interaction_data.get("unit")),
+                )
+            elif ct == "math_error" and isinstance(interaction_data.get("steps"), list) and interaction_data.get("steps"):
+                item_spec["deterministic_verification"] = verify_math_error_answer(
+                    student_ans,
+                    interaction_data,
+                )
         rubric_spec.append(item_spec)
+
+    # Priorizar math_lab sobre code_lab para no pisar reglas matematicas en nodos hibridos
+    is_math_lab = not has_language_challenge and (engine_type == "math_lab" or has_math_challenge)
 
     senior_dev_rules = ""
     if has_language_challenge:
@@ -2077,6 +2704,34 @@ def evaluate_with_ai(
             "`covered_points`). Otorga credito parcial justo: un typo menor (ej. `every days` cuando si corrigio `go -> goes`) "
             "es `partial`, NO `failed` ni 0 puntos.\n"
         )
+    elif is_math_lab:
+        hybrid_code_note = (
+            "- Si algun item puntual del nodo hibrido es `debug`, `implement` o `trace`, evalua ese codigo con rigor tecnico "
+            "segun su lenguaje y `starter_code`, pero NO exijas codigo en los retos matematicos.\n"
+            if has_code_challenge
+            else "- PROHIBIDO exigir o incluir codigo de programacion en las correcciones de este nodo puramente cuantitativo.\n"
+        )
+        senior_dev_rules = (
+            "\nMODO PROFESOR CUANTITATIVO / NEURO-SIMBOLICO (`math_lab`):\n"
+            "- Evalua las respuestas matematicas, estadisticas, fisicas, financieras o de optimizacion como un profesor universitario riguroso.\n"
+            "- REGLA NEURO-SIMBOLICA INNEGOCIABLE (`deterministic_verification`): Cuando un item incluya el objeto "
+            "`deterministic_verification`, NO recalcules ni contradigas el veredicto numerico del verificador determinista; "
+            "usalo como verdad exacta para el resultado final y enfoca tu evaluacion en diagnosticar el planteamiento, "
+            "formulas, signos, unidades y procedimiento.\n"
+            "  * En `numeric_solve`: si `deterministic_verification.is_close` es `true`, valida que el procedimiento/unidades "
+            "sean coherentes (si `requires_steps` es `true`, exige planteamiento valido); si `is_close` es `false`, NO marques "
+            "el criterio del resultado numerico como cubierto y explica la causa concreta aprovechando `error_hint` "
+            "(dando credito parcial justo si la formula y el planteamiento estuvieron bien y solo fallo un paso aritmetico).\n"
+            "  * En `math_error`: respeta estrictamente `deterministic_verification.step_match` para el paso seleccionado y evalua "
+            "ademas si la correccion matematica propuesta por el estudiante es equivalente y correcta.\n"
+            "  * En `step_derivation`: acepta desarrollos algebraicamente equivalentes y metodos alternativos validos que lleguen "
+            "al resultado correcto respetando hipotesis, signos y dominio.\n"
+            "- Usa LaTeX limpio (`$...$` en linea y `$$...$$` en bloque) en `diagnosis`, `code_fixes`, `corrected_solution` "
+            "y `re_explanation` (manteniendo montos monetarios normales como `$100.000`).\n"
+            "- En `code_fixes` senala cada paso erroneo (`broken_snippet`: paso o expresion del estudiante, "
+            "`fixed_snippet`: paso corregido en LaTeX, `why`: motivo matematico concreto).\n"
+            f"{hybrid_code_note}"
+        )
     elif has_code_challenge:
         senior_dev_rules = (
             "\nMODO SENIOR DEV / PROFESOR EXIGENTE DE CODIGO (`code_lab`):\n"
@@ -2098,31 +2753,58 @@ def evaluate_with_ai(
             "bloque de codigo Markdown limpio (en el mismo lenguaje de la pregunta) mostrando la correccion o guia.\n"
         )
 
-    json_example = (
-        "{\n"
-        '  "score": 7.5,\n'
-        '  "covered_points": ["q1::0", "q1::1"],\n'
-        '  "imprecisions": ["En q1: sobra la -s en every day (es singular)."],\n'
-        '  "re_explanation": "Breve re-explicacion conversada en espanol con ejemplos en ingles (solo si score < 7.0, vacio si >= 7.0; SIN bloques de codigo de programacion)",\n'
-        '  "routing_suggestion": "Reintenta este nodo reforzando tercera persona singular (-s/-es) antes de avanzar.",\n'
-        '  "prompt_reviews": [\n'
-        "    {\n"
-        '      "prompt_id": "q1",\n'
-        '      "status": "partial",\n'
-        '      "diagnosis": "Corregiste bien go -> goes, pero agregaste plural innecesario en every day.",\n'
-        '      "code_fixes": [\n'
-        "        {\n"
-        '          "broken_snippet": "He goes to school every days.",\n'
-        '          "fixed_snippet": "He goes to school every day.",\n'
-        '          "why": "Este cambio corrige every day, que siempre va en singular en ingles."\n'
-        "        }\n"
-        "      ],\n"
-        '      "corrected_solution": "He goes to school every day."\n'
-        "    }\n"
-        "  ]\n"
-        "}"
-        if has_language_challenge
-        else (
+    if has_language_challenge:
+        json_example = (
+            "{\n"
+            '  "score": 7.5,\n'
+            '  "covered_points": ["q1::0", "q1::1"],\n'
+            '  "imprecisions": ["En q1: sobra la -s en every day (es singular)."],\n'
+            '  "re_explanation": "Breve re-explicacion conversada en espanol con ejemplos en ingles (solo si score < 7.0, vacio si >= 7.0; SIN bloques de codigo de programacion)",\n'
+            '  "routing_suggestion": "Reintenta este nodo reforzando tercera persona singular (-s/-es) antes de avanzar.",\n'
+            '  "prompt_reviews": [\n'
+            "    {\n"
+            '      "prompt_id": "q1",\n'
+            '      "status": "partial",\n'
+            '      "diagnosis": "Corregiste bien go -> goes, pero agregaste plural innecesario en every day.",\n'
+            '      "code_fixes": [\n'
+            "        {\n"
+            '          "broken_snippet": "He goes to school every days.",\n'
+            '          "fixed_snippet": "He goes to school every day.",\n'
+            '          "why": "Este cambio corrige every day, que siempre va en singular en ingles."\n'
+            "        }\n"
+            "      ],\n"
+            '      "corrected_solution": "He goes to school every day."\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+    elif is_math_lab:
+        json_example = (
+            "{\n"
+            '  "score": 7.5,\n'
+            '  "covered_points": ["q1::0"],\n'
+            '  "imprecisions": ["En el descuento del flujo faltó dividir por $(1 + r)^t$ en lugar de multiplicar."],\n'
+            '  "re_explanation": "Breve re-explicacion paso a paso con formulas en `$...$` / `$$...$$` (solo si score < 7.0, vacio si >= 7.0)",\n'
+            '  "routing_suggestion": "Reintenta este nodo cuidando el factor de descuento compuesto antes de avanzar.",\n'
+            '  "prompt_reviews": [\n'
+            "    {\n"
+            '      "prompt_id": "q1",\n'
+            '      "status": "partial",\n'
+            '      "diagnosis": "Planteaste bien la inversion inicial $-100.000$, pero aplicaste capitalizacion en vez de descuento.",\n'
+            '      "code_fixes": [\n'
+            "        {\n"
+            '          "broken_snippet": "$VAN = -100.000 + 120.000 \\\\times 1.10$",\n'
+            '          "fixed_snippet": "$VAN = -100.000 + \\\\frac{120.000}{1.10} \\\\approx 9.090,91$",\n'
+            '          "why": "Para traer un flujo futuro a valor presente se divide por $(1+r)^t$, no se multiplica."\n'
+            "        }\n"
+            "      ],\n"
+            '      "corrected_solution": "$$VAN = -100.000 + \\\\frac{120.000}{1.10} \\\\approx 9.090,91$$"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+    else:
+        json_example = (
             "{\n"
             '  "score": 7.5,\n'
             '  "covered_points": ["q1::0", "q1::1"],\n'
@@ -2146,7 +2828,6 @@ def evaluate_with_ai(
             "  ]\n"
             "}"
         )
-    )
 
     system_prompt = (
         "Eres el Evaluador Socratico de Brotal. Evaluas respuestas a ciegas de un estudiante universitario "
@@ -2192,6 +2873,12 @@ def evaluate_with_ai(
     except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         if has_language_challenge or has_interactive_language:
             return evaluate_language_fallback_deterministic(
+                node_title=node_title,
+                eval_prompts=eval_prompts,
+                answers_by_prompt=answers_by_prompt,
+            )
+        if is_math_lab:
+            return evaluate_math_fallback_deterministic(
                 node_title=node_title,
                 eval_prompts=eval_prompts,
                 answers_by_prompt=answers_by_prompt,
@@ -2270,9 +2957,11 @@ evaluate_answers_with_ai = evaluate_with_ai
 
 
 def _strip_bullets(story: str) -> str:
-    lines = story.splitlines()
+    normalized = normalize_latex_delimiters(story or "")
+    lines = normalized.splitlines()
     cleaned_lines: list[str] = []
     in_code_block = False
+    in_math_block = False
     for ln in lines:
         stripped = ln.strip()
         if stripped.startswith("```"):
@@ -2280,6 +2969,22 @@ def _strip_bullets(story: str) -> str:
             cleaned_lines.append(stripped)
             continue
         if in_code_block:
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 2) or (
+            stripped.startswith(r"\[") and stripped.endswith(r"\]") and len(stripped) > 4
+        ):
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if (
+            stripped == "$$"
+            or (not in_math_block and stripped.startswith(("$$", r"\[")))
+            or (in_math_block and stripped.endswith(("$$", r"\]")))
+        ):
+            in_math_block = not in_math_block
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if in_math_block:
             cleaned_lines.append(ln.rstrip())
             continue
         if not stripped:
@@ -2445,7 +3150,11 @@ def regenerate_story_with_ai(
         or str(q.get("language") or "").strip().lower() == "en"
         for q in eval_prompts
     )
-    is_code_lab = not is_language_studio and (
+    is_math_lab = not is_language_studio and (
+        engine_type == "math_lab"
+        or any(str(q.get("challenge_type") or "concept") in MATH_CHALLENGE_TYPES for q in eval_prompts)
+    )
+    is_code_lab = not is_language_studio and not is_math_lab and (
         engine_type == "code_lab"
         or any(
             str(q.get("challenge_type") or "concept") in ("debug", "implement", "trace") or q.get("starter_code")
@@ -2475,7 +3184,9 @@ def regenerate_story_with_ai(
                 "- PROHIBIDO escribir una clase teorica larga ni bloques de codigo extensos.\n"
                 "- Indica en prosa directa: (1) el **objetivo practico** del taller/simulacro, (2) el **escenario aplicado** "
                 "que enfrentara el estudiante, y (3) que **conceptos o habilidades previas** integra a ciegas.\n"
-                "- Usa entre 2 y 4 conceptos clave en `**negrita**`. Sin listas con vinetas ni encabezados markdown."
+                "- Usa entre 2 y 4 conceptos clave en `**negrita**`. Sin listas con vinetas ni encabezados markdown.\n"
+                "- PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en texto visible.\n"
+                "- Para matematica usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA pongas comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``."
             )
             practice_user = (
                 f"Ramo: {course_title}\n"
@@ -2524,6 +3235,17 @@ def regenerate_story_with_ai(
             "`| Expresion / Regla | Cuando se usa | Ejemplo | Trampa ES -> EN |` (para preposiciones, posesivos o vocabulario). "
             "Cubre explicitamente todo el vocabulario y gramatica evaluados."
         )
+    elif is_math_lab:
+        code_lab_story_rule = (
+            "\n- MODO `math_lab` ACTIVO (Matematicas / Estadistica / Fisica / Finanzas / Optimizacion): "
+            "Explica la intuicion del modelo, incluye al menos 1 formula central en bloque LaTeX `$$...$$` "
+            "(y simbolos inline `$...$`, dejando montos monetarios normales como `$100.000`) e integra "
+            "un ejemplo numérico o algebraico resuelto paso a paso definiendo cada variable, "
+            "unidades y la trampa de calculo/signo mas frecuente. "
+            "USA EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO usar `\\(...\\)` o `\\[...\\]`). "
+            "PROHIBIDO poner comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``. "
+            "NO inventes bloques de codigo de programacion."
+        )
     elif is_code_lab:
         code_lab_story_rule = (
             f"\n- MODO `code_lab` ACTIVO (lenguaje `{inferred_lang}`): Incluye 1 ejemplo de codigo real corto y limpio "
@@ -2545,8 +3267,10 @@ def regenerate_story_with_ai(
             "- DESTACADOS VISUALES: Marca entre 3 y 6 conceptos, reglas o palabras clave fundamentales por historia con "
             "`**negrita**` (ej. `**polimorfismo dinamico**`, `**@Override**`, `**pasa por valor**`)."
             f"{code_lab_story_rule}\n"
+            "- PROHIBIDO mencionar terminos internos del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en el texto visible al estudiante.\n"
+            "- Si escribes expresiones matematicas, usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA mezcles comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``.\n"
             "- PROHIBIDO usar listas con vinetas, numeraciones o encabezados markdown: entrega unicamente los parrafos "
-            "de prosa (y el bloque cercado si es `code_lab` o `language_studio`)."
+            "de prosa (y el bloque cercado si es `code_lab` / `language_studio`, o bloques `$$...$$` si es `math_lab`)."
         )
         user_prompt = (
             f"Ramo: {course_title}\n"
@@ -2583,6 +3307,18 @@ def regenerate_story_with_ai(
                 f"en lugar de empezar directamente con `\"Is important\"`)."
             )
             return (alt_en, "local_fallback")
+        if is_math_lab:
+            alt_math = _strip_bullets(
+                f"Para dominar **{node_title}** en {course_title}, conecta primero el modelo cuantitativo con su "
+                f"interpretación práctica: {node_summary}. Verifica siempre las **variables**, sus **unidades** y las "
+                f"**condiciones de aplicación** antes de operar: {concepts_prose}.\n\n"
+                "$$\n"
+                "\\text{Resultado} = f(x_1, x_2, \\dots, x_n)\n"
+                "$$\n\n"
+                f"En un **ejemplo resuelto paso a paso**, sustituye los datos verificando signos y orden de operaciones, "
+                f"comprueba si el orden de magnitud tiene sentido en {course_title} y evita redondear en pasos intermedios."
+            )
+            return (alt_math, "local_fallback")
         code_block_section = (
             f"\n\n{_fallback_story_code_block(node_title, inferred_lang)}\n\n"
             if is_code_lab
@@ -2811,7 +3547,11 @@ def regenerate_questions_with_ai(
         or str(p.get("language") or "").strip().lower() == "en"
         for p in source_prompts
     )
-    is_code_lab = not is_language_studio and (
+    is_math_lab = not is_language_studio and (
+        engine_type == "math_lab"
+        or any(str(p.get("challenge_type") or "concept") in MATH_CHALLENGE_TYPES for p in source_prompts)
+    )
+    is_code_lab = not is_language_studio and not is_math_lab and (
         engine_type == "code_lab"
         or any(
             str(p.get("challenge_type") or "concept") in ("debug", "implement", "trace") or p.get("starter_code")
@@ -2858,6 +3598,25 @@ def regenerate_questions_with_ai(
             "   - `find_error`: MAXIMO 1 error atomico por oracion (NUNCA 2 simultaneos, p.ej. concordancia + cuantificador en 'There is any books'); evalua estrictamente la gramatica/vocabulario del nodo actual; `allow_no_error` siempre `true`.\n"
             "   - `translate`: la oracion fuente va en ESPANOL (p.ej. Traduce al ingles: \"Estudio ingles todas las tardes.\"), NUNCA ya en ingles.\n"
             "   - Prohibido numerar `question` (sin '1. ', '5. ') y prohibido repetir preguntas con el mismo texto.\n"
+        )
+    elif is_math_lab:
+        code_lab_regen_rule = (
+            "\n5. MODO `math_lab` ACTIVO (`\"language\": \"text\"`, `\"starter_code\": null` en retos matematicos): "
+            "Mezcla retos cuantitativos variados usando EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`; "
+            "mantiene montos como `$100.000` y NUNCA pongas comandos LaTeX `\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar` dentro de backticks `` `...` ``): "
+            "`\"numeric_solve\"`, `\"step_derivation\"`, `\"math_error\"` y `\"concept\"` (discriminacion de modelos/supuestos).\n"
+            "   - CUOTAS MINIMAS OBLIGATORIAS EN `math_lab`:\n"
+            "     * En `theory`: AL MENOS 1 reto estructurado (`numeric_solve`, `step_derivation` o `math_error`).\n"
+            "     * En `practice` (5-8 preguntas): AL MENOS 3 retos estructurados (>= 50%) combinando `numeric_solve`, `step_derivation` y `math_error`, y MAXIMO 2-3 `concept`.\n"
+            "   - CONTRATO DE `interaction_data` Y REGLAS DE CALIDAD:\n"
+            "     * `numeric_solve`: `{\"expected_value\": <numero float/int exacto>, \"tolerance_rel\": 0.02, \"tolerance_abs\": 0.0001, \"unit\": \"...\" (SOLO si el enunciado especifica una unidad fisica/monetaria; usar null/omitir si es adimensional como probabilidad o z-score), \"requires_steps\": true}`. "
+            "OBLIGATORIO usar DATOS NUMERICOS NUEVOS (NUNCA copiar los mismos numeros del ejemplo resuelto en `story_script`).\n"
+            "     * `step_derivation`: `{\"expected_latex\": \"expresion o ecuacion matematica pura en LaTeX\", \"variables\": [\"x\", ...]}`. "
+            "PROHIBIDO usar `step_derivation` para pedir comandos de programacion de 1 linea (R/Python/SQL como `p <- p[p > 0]` o `pbinom(...)`) y PROHIBIDO mezclar codigo con comandos LaTeX (`-sum(p * \\log_2(p))`) en `expected_latex`/`correction_latex`.\n"
+            "     * `math_error`: `{\"steps\": [\"Paso 1: <expresion o calculo concreto>\", \"Paso 2: ...\", \"Paso 3: ...\"], \"error_step_index\": <indice 0-based (0=Paso 1, 1=Paso 2...) o null>, \"correction_latex\": \"...\", \"allow_no_error\": true}`. "
+            "Cada paso DEBE contener expresiones o calculos concretos (NUNCA etiquetas vagas de 2 palabras como 'Paso 1: Funcion acumulada'); PROHIBIDO spoilear el error en `question`; verifica que `error_step_index` (0-based) apunte exactamente al paso defectuoso; NUNCA inventes falsedades sobre funciones reales (ej. `var(x)` en R ya divide por `n-1`, no por `n`).\n"
+            "   - PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en texto visible.\n"
+            "   - PROHIBIDO inventar retos de codigo si `story_script` no contiene bloques de codigo reales.\n"
         )
     elif is_code_lab:
         comment_hint = (
@@ -2917,6 +3676,8 @@ def regenerate_questions_with_ai(
                 extra_cycle = ["find_error", "dictation", "translate", "speaking_prompt"]
             else:
                 extra_cycle = ["word_order", "categorize", "find_error", "dictation", "translate", "speaking_prompt"]
+        elif is_math_lab:
+            extra_cycle = ["numeric_solve", "step_derivation", "math_error", "concept"]
         elif is_code_lab:
             extra_cycle = ["debug", "implement", "trace", "debug", "implement", "trace"]
         else:
@@ -2932,6 +3693,7 @@ def regenerate_questions_with_ai(
             if diff_lvl >= 2
             else ("contexto aplicado distinto" if diff_lvl == 1 else "caso integrador")
         )
+        picked_ct = extra_cycle[n_idx % len(extra_cycle)]
         return {
             "id": f"q{n_idx + 1}",
             "question": "",
@@ -2939,8 +3701,12 @@ def regenerate_questions_with_ai(
                 base_pts[n_idx % len(base_pts)],
                 f"Aplica {node_title} en un {lvl_tag} #{n_idx + 1}",
             ],
-            "challenge_type": extra_cycle[n_idx % len(extra_cycle)],
-            "language": "en" if is_language_studio else inferred_lang,
+            "challenge_type": picked_ct,
+            "language": (
+                "en"
+                if is_language_studio
+                else ("text" if picked_ct in MATH_CHALLENGE_TYPES else inferred_lang)
+            ),
             "starter_code": None,
         }
 
@@ -3089,6 +3855,8 @@ def regenerate_questions_with_ai(
                 lang = "r"
             if ct in LANGUAGE_CHALLENGE_TYPES or is_language_studio:
                 lang = "en"
+            elif ct in MATH_CHALLENGE_TYPES:
+                lang = "text"
             elif lang not in ("java", "sql", "python", "c", "r", "en", "text"):
                 lang = inferred_lang
 
@@ -3126,6 +3894,13 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx,
             )
+            if (
+                ct == "step_derivation"
+                and isinstance(interaction_data, dict)
+                and looks_like_code_in_step_derivation(str(interaction_data.get("expected_latex") or ""))
+            ):
+                ct = "concept"
+                interaction_data = None
             if ct == "dictation" and isinstance(interaction_data, dict):
                 clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
 
@@ -3201,6 +3976,8 @@ def regenerate_questions_with_ai(
                 lang = "r"
             if ct in LANGUAGE_CHALLENGE_TYPES or is_language_studio:
                 lang = "en"
+            elif ct in MATH_CHALLENGE_TYPES:
+                lang = "text"
             elif lang not in ("java", "sql", "python", "c", "r", "en", "text"):
                 lang = inferred_lang
 
@@ -3280,6 +4057,47 @@ def regenerate_questions_with_ai(
                 new_q = alt_di if alt_di != prev_q else (
                     f"Dictado en inglés ({node_title}): reproduce el audio y escribe la oración completa con precisión."
                 )
+            elif ct == "numeric_solve":
+                prev_idata = orig.get("interaction_data") if isinstance(orig.get("interaction_data"), dict) else {}
+                raw_fb_idata = dict(prev_idata) if prev_idata else {
+                    "expected_value": 100.0,
+                    "tolerance_rel": 0.02,
+                    "tolerance_abs": 1e-4,
+                    "requires_steps": True,
+                }
+                alt_num = (
+                    f"Calcula el valor numérico requerido para {node_title} ({course_title}) mostrando el planteamiento paso a paso ({focus})."
+                )
+                new_q = alt_num if alt_num != prev_q else (
+                    f"Resuelve numéricamente un caso aplicado de {node_title} verificando unidades y procedimiento: {focus}."
+                )
+            elif ct == "step_derivation":
+                prev_idata = orig.get("interaction_data") if isinstance(orig.get("interaction_data"), dict) else {}
+                raw_fb_idata = dict(prev_idata) if prev_idata else {"variables": ["x", "y"]}
+                alt_sd = (
+                    f"Plantea y deriva paso a paso la expresión matemática de {node_title} justificando cada transformación ({focus})."
+                )
+                new_q = alt_sd if alt_sd != prev_q else (
+                    f"Desarrolla simbólicamente el modelo de {node_title} indicando supuestos, signos y variables: {focus}."
+                )
+            elif ct == "math_error":
+                prev_idata = orig.get("interaction_data") if isinstance(orig.get("interaction_data"), dict) else {}
+                raw_fb_idata = dict(prev_idata) if prev_idata.get("steps") else {
+                    "steps": [
+                        f"Paso 1: Se plantea la ecuación inicial de {node_title} a partir de los datos.",
+                        "Paso 2: Se invierte el signo o el factor de despeje al simplificar la expresión.",
+                        "Paso 3: Se evalúa el resultado final arrastrando la simplificación previa.",
+                    ],
+                    "error_step_index": 1,
+                    "correction_latex": "Revisar signo y factor de despeje en el Paso 2",
+                    "allow_no_error": True,
+                }
+                alt_me = (
+                    f"Analiza la resolución paso a paso de {node_title}, identifica en qué paso ocurre el error y escribe la corrección."
+                )
+                new_q = alt_me if alt_me != prev_q else (
+                    f"Revisa cada paso de la derivación en {node_title}: selecciona el paso erróneo y corrígelo (o marca 'Sin error')."
+                )
             else:
                 tpl = templates[idx % len(templates)]
                 new_q = tpl.format(metaphor=metaphor_hint, node=node_title, course=course_title, focus=focus)
@@ -3314,6 +4132,13 @@ def regenerate_questions_with_ai(
                 node_title=node_title,
                 idx=idx + 1,
             )
+            if (
+                ct == "step_derivation"
+                and isinstance(interaction_data, dict)
+                and looks_like_code_in_step_derivation(str(interaction_data.get("expected_latex") or ""))
+            ):
+                ct = "concept"
+                interaction_data = None
             if ct == "dictation" and isinstance(interaction_data, dict):
                 clean_q = sanitize_dictation_question(clean_q, str(interaction_data.get("audio_text") or ""))
             updated_fallback.append(
@@ -3619,7 +4444,7 @@ def _build_fallback_exam_route(
             if weak:
                 raw_min = 20
             elif lvl == 0:
-                raw_min = 20 if engine_type == "code_lab" else 15
+                raw_min = 20 if engine_type in ("code_lab", "math_lab") else 15
             else:
                 raw_min = 10
             est = _clamp_step_minutes(raw_min, branch="theory", action=action, matched_node=n)
@@ -3851,7 +4676,7 @@ def generate_exam_route_with_ai(
             "action ('study_and_eval' | 'spaced_review' | 'practice_exam' | 'custom'), "
             "target_mastery (1, 2 o 3), estimated_minutes, reason (1 línea concreta de por qué ahora).\n"
             "- TIEMPOS REALISTAS ANTI-INFLADO (OBLIGATORIO, según rendimiento real de cada nodo):\n"
-            "  * Teoría nueva (`mastery_level == 0`): 12–20 min (15–25 min si `engine_type == 'code_lab'`).\n"
+            "  * Teoría nueva (`mastery_level == 0`): 12–20 min (15–25 min si `engine_type` es `'code_lab'` o `'math_lab'`).\n"
             "  * Repaso espaciado (`mastery_level` 1 o 2 con buena nota): 8–12 min (PROHIBIDO inflar a 45–60 min).\n"
             "  * Refuerzo por bajo rendimiento (`best_score < 7`, `last_score < 7` o `consecutive_fails >= 1`): 18–25 min.\n"
             "  * Taller práctico (`branch == 'practice'`): 20–30 min.\n"

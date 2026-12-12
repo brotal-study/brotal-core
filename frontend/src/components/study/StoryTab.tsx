@@ -39,6 +39,7 @@ import {
 } from '../../api/study'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
+import { InlineMath, MathBlock, MathText } from '../common/MathText'
 import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import { getLanguageExtension } from './CodeChallengeInput'
 import CinemaReelModal from './CinemaReelModal'
@@ -151,11 +152,11 @@ function buildWordWindows(
     })
   }
 
-  // Fallback proporcional por palabra dentro de cada ventana de oracion
+  // Fallback proporcional por palabra dentro de cada ventana de oracion (excluyendo inlineMath con indice -1)
   const out: { start: number; end: number; sentenceIndex: number }[] = []
   sentences.forEach((sent, sIdx) => {
     const sWin = sentenceWindows[sIdx] ?? { start: sIdx * 3, end: (sIdx + 1) * 3 }
-    const sWords = sent.words
+    const sWords = sent.words.filter((w) => w.globalWordIndex >= 0)
     if (sWords.length === 0) return
     const sDur = Math.max(0.15, sWin.end - sWin.start)
     const weights = sWords.map((w) => Math.max(1, w.text.length))
@@ -186,7 +187,10 @@ export default function StoryTab({
 }: Props) {
   const resolvedEngine = engineType || 'concept_tree'
   const isCodeLab = resolvedEngine === 'code_lab'
-  const supportsCinemaReel = resolvedEngine === 'code_lab' || resolvedEngine === 'concept_tree'
+  const supportsCinemaReel =
+    resolvedEngine === 'code_lab' ||
+    resolvedEngine === 'concept_tree' ||
+    resolvedEngine === 'math_lab'
   const explanationStyle = useStudyStore((s) => s.explanationStyle)
   const setExplanationStyle = useStudyStore((s) => s.setExplanationStyle)
   const speech = useSpeech(node.story_script)
@@ -681,14 +685,16 @@ export default function StoryTab({
       {!worldMetaphor && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="min-w-0 flex-1 break-words text-sm text-slate-600 dark:text-slate-300">
-            {node.summary}
+            <MathText text={node.summary} inline />
           </p>
           {regenerateControls}
         </div>
       )}
 
       {worldMetaphor && (
-        <p className="break-words text-sm text-slate-600 dark:text-slate-300">{node.summary}</p>
+        <p className="break-words text-sm text-slate-600 dark:text-slate-300">
+          <MathText text={node.summary} inline />
+        </p>
       )}
 
       {regenerating && (
@@ -892,9 +898,19 @@ export default function StoryTab({
                 key={`table-${bIdx}`}
                 headers={block.headers}
                 rows={block.rows}
-                accentTone={resolvedEngine === 'language_studio' ? 'teal' : 'indigo'}
+                accentTone={
+                  resolvedEngine === 'language_studio'
+                    ? 'teal'
+                    : resolvedEngine === 'math_lab'
+                      ? 'violet'
+                      : 'indigo'
+                }
               />
             )
+          }
+
+          if (block.type === 'math') {
+            return <MathBlock key={`math-${bIdx}`} latex={block.latex} />
           }
 
           const pSentences = block.sentences
@@ -912,44 +928,161 @@ export default function StoryTab({
                       isActiveSentence ? 'bg-indigo-50/70 dark:bg-indigo-950/40' : ''
                     }`}
                   >
-                    {s.words.map((w, wIdx) => {
-                      const isActiveWord = activeWordIndex === w.globalWordIndex
-                      return (
-                        <span key={w.globalWordIndex}>
-                          <span
-                            ref={(el) => {
-                              wordRefs.current[w.globalWordIndex] = el
-                            }}
-                            role="button"
-                            tabIndex={0}
-                            title="Clic para saltar a esta palabra en el audio"
-                            onClick={() => void handleWordClick(w.globalWordIndex, s.globalIndex)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault()
-                                void handleWordClick(w.globalWordIndex, s.globalIndex)
-                              }
-                            }}
-                            className={`cursor-pointer rounded-[2px] transition-colors ${
-                              w.inlineCode
-                                ? 'font-mono text-[0.9em] bg-slate-100 dark:bg-slate-800 px-1 rounded'
-                                : ''
-                            } ${
-                              w.highlighted
-                                ? 'font-semibold text-slate-950 dark:text-white bg-amber-100/75 dark:bg-amber-900/35 px-0.5 rounded-[2px]'
-                                : ''
-                            } ${
-                              isActiveWord
-                                ? 'bg-indigo-100 dark:bg-indigo-900/60 border-b-2 border-indigo-500 dark:border-indigo-400 rounded-[2px]'
-                                : 'hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
-                            }`}
-                          >
-                            {w.text}
+                    {(() => {
+                      type WordRenderUnit =
+                        | { kind: 'single'; word: StoryWord; endIdx: number }
+                        | { kind: 'codeGroup'; groupId: number; words: StoryWord[]; endIdx: number }
+
+                      const units: WordRenderUnit[] = []
+                      let wi = 0
+                      while (wi < s.words.length) {
+                        const w = s.words[wi]
+                        if (w.inlineCode && w.codeGroupId !== undefined) {
+                          const gid = w.codeGroupId
+                          const group: StoryWord[] = [w]
+                          let wj = wi + 1
+                          while (
+                            wj < s.words.length &&
+                            s.words[wj].inlineCode &&
+                            s.words[wj].codeGroupId === gid
+                          ) {
+                            group.push(s.words[wj])
+                            wj += 1
+                          }
+                          units.push({ kind: 'codeGroup', groupId: gid, words: group, endIdx: wj - 1 })
+                          wi = wj
+                        } else {
+                          units.push({ kind: 'single', word: w, endIdx: wi })
+                          wi += 1
+                        }
+                      }
+
+                      return units.map((unit) => {
+                        if (unit.kind === 'codeGroup') {
+                          const groupHighlighted = unit.words.some((cw) => cw.highlighted)
+                          return (
+                            <span key={`cg-${s.globalIndex}-${unit.groupId}`}>
+                              <code
+                                className={`inline rounded border border-slate-200/90 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.88em] text-slate-900 dark:border-slate-700/80 dark:bg-slate-800 dark:text-slate-100 ${
+                                  groupHighlighted
+                                    ? 'font-semibold ring-1 ring-amber-300/80 dark:ring-amber-700/70'
+                                    : ''
+                                }`}
+                              >
+                                {unit.words.map((cw, cIdx) => {
+                                  const isActiveWord = activeWordIndex === cw.globalWordIndex
+                                  return (
+                                    <span key={cw.globalWordIndex}>
+                                      <span
+                                        ref={(el) => {
+                                          wordRefs.current[cw.globalWordIndex] = el
+                                        }}
+                                        role="button"
+                                        tabIndex={0}
+                                        title="Clic para saltar a esta palabra en el audio"
+                                        onClick={() =>
+                                          void handleWordClick(cw.globalWordIndex, s.globalIndex)
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' || e.key === ' ') {
+                                            e.preventDefault()
+                                            void handleWordClick(cw.globalWordIndex, s.globalIndex)
+                                          }
+                                        }}
+                                        className={`cursor-pointer rounded-[2px] transition-colors ${
+                                          isActiveWord
+                                            ? 'border-b-2 border-indigo-500 bg-indigo-200/90 text-slate-950 dark:border-indigo-400 dark:bg-indigo-800/80 dark:text-white'
+                                            : 'hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
+                                        }`}
+                                      >
+                                        {cw.text}
+                                      </span>
+                                      {cIdx < unit.words.length - 1 ? ' ' : ''}
+                                    </span>
+                                  )
+                                })}
+                              </code>
+                              {unit.endIdx < s.words.length - 1 ? ' ' : ''}
+                            </span>
+                          )
+                        }
+
+                        const w = unit.word
+                        const wIdx = unit.endIdx
+                        if (w.inlineMath) {
+                          const firstSpokenWord = s.words.find((sw) => sw.globalWordIndex >= 0)
+                          return (
+                            <span key={`m-${s.globalIndex}-${w.wordInSentenceIndex}`}>
+                              <span
+                                role="button"
+                                tabIndex={0}
+                                title="Fórmula matemática (clic para saltar a esta oración en el audio)"
+                                onClick={() =>
+                                  void handleWordClick(
+                                    firstSpokenWord ? firstSpokenWord.globalWordIndex : 0,
+                                    s.globalIndex,
+                                  )
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault()
+                                    void handleWordClick(
+                                      firstSpokenWord ? firstSpokenWord.globalWordIndex : 0,
+                                      s.globalIndex,
+                                    )
+                                  }
+                                }}
+                                className={`mx-0.5 inline-block cursor-pointer rounded px-1 py-0.5 align-baseline transition-colors hover:bg-violet-100/70 dark:hover:bg-violet-900/40 ${
+                                  w.highlighted
+                                    ? 'bg-amber-100/75 dark:bg-amber-900/35'
+                                    : ''
+                                }`}
+                              >
+                                <InlineMath latex={w.text} />
+                              </span>
+                              {wIdx < s.words.length - 1 ? ' ' : ''}
+                            </span>
+                          )
+                        }
+
+                        const isActiveWord = activeWordIndex === w.globalWordIndex
+                        return (
+                          <span key={w.globalWordIndex}>
+                            <span
+                              ref={(el) => {
+                                wordRefs.current[w.globalWordIndex] = el
+                              }}
+                              role="button"
+                              tabIndex={0}
+                              title="Clic para saltar a esta palabra en el audio"
+                              onClick={() => void handleWordClick(w.globalWordIndex, s.globalIndex)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  void handleWordClick(w.globalWordIndex, s.globalIndex)
+                                }
+                              }}
+                              className={`cursor-pointer rounded-[2px] transition-colors ${
+                                w.inlineCode
+                                  ? 'rounded bg-slate-100 px-1 font-mono text-[0.9em] dark:bg-slate-800'
+                                  : ''
+                              } ${
+                                w.highlighted
+                                  ? 'rounded-[2px] bg-amber-100/75 px-0.5 font-semibold text-slate-950 dark:bg-amber-900/35 dark:text-white'
+                                  : ''
+                              } ${
+                                isActiveWord
+                                  ? 'rounded-[2px] border-b-2 border-indigo-500 bg-indigo-100 dark:border-indigo-400 dark:bg-indigo-900/60'
+                                  : 'hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
+                              }`}
+                            >
+                              {w.text}
+                            </span>
+                            {wIdx < s.words.length - 1 ? ' ' : ''}
                           </span>
-                          {wIdx < s.words.length - 1 ? ' ' : ''}
-                        </span>
-                      )
-                    })}
+                        )
+                      })
+                    })()}
                     {sIdx < pSentences.length - 1 ? ' ' : ''}
                   </span>
                 )
@@ -1230,27 +1363,7 @@ function StoryCodeBlock({
 }
 
 function renderInlineCellText(raw: string) {
-  const tokens = raw.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).filter(Boolean)
-  return tokens.map((tok, i) => {
-    if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
-      return (
-        <strong key={i} className="font-semibold text-slate-950 dark:text-white">
-          {tok.slice(2, -2)}
-        </strong>
-      )
-    }
-    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
-      return (
-        <code
-          key={i}
-          className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.88em] text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-        >
-          {tok.slice(1, -1)}
-        </code>
-      )
-    }
-    return <span key={i}>{tok}</span>
-  })
+  return <MathText text={raw} inline />
 }
 
 export function StoryTableCard({
@@ -1260,16 +1373,20 @@ export function StoryTableCard({
 }: {
   headers: string[]
   rows: string[][]
-  accentTone?: 'teal' | 'indigo'
+  accentTone?: 'teal' | 'indigo' | 'violet'
 }) {
   const headerClasses =
     accentTone === 'teal'
       ? 'bg-teal-50/90 text-teal-950 dark:bg-teal-950/55 dark:text-teal-100'
-      : 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-950/55 dark:text-indigo-100'
+      : accentTone === 'violet'
+        ? 'bg-violet-50/90 text-violet-950 dark:bg-violet-950/55 dark:text-violet-100'
+        : 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-950/55 dark:text-indigo-100'
   const borderClasses =
     accentTone === 'teal'
       ? 'border-teal-200/90 dark:border-teal-800/70'
-      : 'border-indigo-200/90 dark:border-indigo-800/70'
+      : accentTone === 'violet'
+        ? 'border-violet-200/90 dark:border-violet-800/70'
+        : 'border-indigo-200/90 dark:border-indigo-800/70'
 
   return (
     <div

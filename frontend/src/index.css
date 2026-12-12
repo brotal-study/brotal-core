@@ -2,3 +2,14 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 body { @apply bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100; }
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+  margin: 0.5rem 0;
+}
+
+.katex {
+  font-size: 1.03em;
+}

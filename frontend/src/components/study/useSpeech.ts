@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { normalizeLatexDelimiters, preprocessMathMarkdown } from '../common/MathText'
 
 export interface StoryWord {
   globalWordIndex: number
@@ -6,6 +7,8 @@ export interface StoryWord {
   wordInSentenceIndex: number
   text: string
   inlineCode?: boolean
+  codeGroupId?: number
+  inlineMath?: boolean
   highlighted?: boolean
 }
 
@@ -36,6 +39,10 @@ export type StoryBlock =
       type: 'table'
       headers: string[]
       rows: string[][]
+    }
+  | {
+      type: 'math'
+      latex: string
     }
 
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/
@@ -78,11 +85,87 @@ export function extractMarkdownTables(rawText: string): StoryTable[] {
 }
 
 function cleanSentenceDisplayText(sText: string): string {
-  return sText
+  const currencySafe = preprocessMathMarkdown(sText)
+  return currencySafe
+    .replace(/(?<!\\)\$(?:\\.|[^$\\\n])+?(?<!\\)\$/g, ' ')
+    .replace(/\\\$/g, '$')
     .replace(/\*\*([^*\n]+)\*\*/g, '$1')
     .replace(/\*\*/g, '')
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(/`/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim()
+}
+
+function splitSentencesRespectingMath(paragraph: string): string[] {
+  const safe = preprocessMathMarkdown(paragraph)
+  const placeholders: string[] = []
+  const masked = safe.replace(/(?<!\\)\$(?:\\.|[^$\\\n])+?(?<!\\)\$/g, (match) => {
+    const idx = placeholders.length
+    placeholders.push(match)
+    return `__BROTAL_MATH_${idx}__`
+  })
+  const parts = masked
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const list = parts.length > 0 ? parts : [masked.trim()]
+  return list
+    .map((part) => part.replace(/__BROTAL_MATH_(\d+)__/g, (_m, idxStr: string) => placeholders[Number(idxStr)] ?? ''))
+    .filter(Boolean)
+}
+
+function splitInlineMathSegments(segment: string): { kind: 'text' | 'math'; value: string }[] {
+  const normalized = normalizeLatexDelimiters(segment)
+  const out: { kind: 'text' | 'math'; value: string }[] = []
+  let i = 0
+  const n = normalized.length
+  let buf = ''
+
+  const flushText = () => {
+    if (buf) {
+      out.push({ kind: 'text', value: buf })
+      buf = ''
+    }
+  }
+
+  while (i < n) {
+    if (normalized[i] === '\\' && i + 1 < n && normalized[i + 1] === '$') {
+      buf += '\\$'
+      i += 2
+      continue
+    }
+    if (normalized[i] === '$' && normalized[i + 1] !== '$') {
+      let end = -1
+      let j = i + 1
+      while (j < n) {
+        if (normalized[j] === '\\' && j + 1 < n) {
+          j += 2
+          continue
+        }
+        if (normalized[j] === '\n') break
+        if (normalized[j] === '$' && normalized[j + 1] !== '$') {
+          end = j
+          break
+        }
+        j += 1
+      }
+      if (end !== -1) {
+        const latex = normalized.slice(i + 1, end).trim()
+        if (latex.length > 0) {
+          flushText()
+          out.push({ kind: 'math', value: latex })
+          i = end + 1
+          continue
+        }
+      }
+    }
+    buf += normalized[i]
+    i += 1
+  }
+  flushText()
+  return out
 }
 
 function tokenizeSentenceWords(
@@ -94,9 +177,11 @@ function tokenizeSentenceWords(
   const words: StoryWord[] = []
   let globalWordIndex = startGlobalWordIndex
   let wordInSentenceIndex = 0
+  let nextCodeGroupId = 1
+  const currencySafe = preprocessMathMarkdown(sText)
 
-  // Separar segmentos con **negrita** y/o `codigo` sin mostrar marcadores crudos
-  const boldSegments = sText.split(/(\*\*[^*\n]+\*\*)/g).filter(Boolean)
+  // Separar segmentos con **negrita**, `codigo` y formulas atomicas $...$ sin mostrar marcadores crudos
+  const boldSegments = currencySafe.split(/(\*\*[^*\n]+\*\*)/g).filter(Boolean)
   for (const bSeg of boldSegments) {
     const isBoldOuter = bSeg.length >= 4 && bSeg.startsWith('**') && bSeg.endsWith('**')
     const innerBold = isBoldOuter ? bSeg.slice(2, -2) : bSeg.replace(/\*\*/g, '')
@@ -104,23 +189,64 @@ function tokenizeSentenceWords(
     const codeSegments = innerBold.split(/(`[^`\n]+`)/g).filter(Boolean)
     for (const cSeg of codeSegments) {
       const isCode = cSeg.length >= 2 && cSeg.startsWith('`') && cSeg.endsWith('`')
-      const rawInner = isCode ? cSeg.slice(1, -1) : cSeg
-      const hasInnerBold = rawInner.includes('**')
-      const cleanSeg = rawInner.replace(/\*\*/g, '').replace(/`/g, '').trim()
-      const tokens = cleanSeg.split(/\s+/).filter(Boolean)
-      for (const wText of tokens) {
-        const wItem: StoryWord = {
-          globalWordIndex,
-          sentenceIndex: sIdx,
-          wordInSentenceIndex,
-          text: wText,
-          inlineCode: isCode,
-          highlighted: isBoldOuter || hasInnerBold,
+      if (isCode) {
+        const rawInner = cSeg.slice(1, -1)
+        const hasInnerBold = rawInner.includes('**')
+        const cleanSeg = rawInner.replace(/\*\*/g, '').replace(/`/g, '').replace(/\\\$/g, '$').trim()
+        const tokens = cleanSeg.split(/\s+/).filter(Boolean)
+        const codeGroupId = nextCodeGroupId++
+        for (const wText of tokens) {
+          const wItem: StoryWord = {
+            globalWordIndex,
+            sentenceIndex: sIdx,
+            wordInSentenceIndex,
+            text: wText,
+            inlineCode: true,
+            codeGroupId,
+            highlighted: isBoldOuter || hasInnerBold,
+          }
+          globalWordIndex += 1
+          wordInSentenceIndex += 1
+          flatWords.push(wItem)
+          words.push(wItem)
         }
-        globalWordIndex += 1
-        wordInSentenceIndex += 1
-        flatWords.push(wItem)
-        words.push(wItem)
+        continue
+      }
+
+      const mathSegments = splitInlineMathSegments(cSeg)
+      for (const mSeg of mathSegments) {
+        if (mSeg.kind === 'math') {
+          // Token atomico inline KaTeX: no se parte en palabras ni consume slot de flatWords (sincronia 1:1 con TTS)
+          const mathItem: StoryWord = {
+            globalWordIndex: -1,
+            sentenceIndex: sIdx,
+            wordInSentenceIndex,
+            text: mSeg.value,
+            inlineMath: true,
+            highlighted: isBoldOuter,
+          }
+          wordInSentenceIndex += 1
+          words.push(mathItem)
+          continue
+        }
+
+        const hasInnerBold = mSeg.value.includes('**')
+        const cleanSeg = mSeg.value.replace(/\*\*/g, '').replace(/`/g, '').replace(/\\\$/g, '$').trim()
+        const tokens = cleanSeg.split(/\s+/).filter(Boolean)
+        for (const wText of tokens) {
+          const wItem: StoryWord = {
+            globalWordIndex,
+            sentenceIndex: sIdx,
+            wordInSentenceIndex,
+            text: wText,
+            inlineCode: false,
+            highlighted: isBoldOuter || hasInnerBold,
+          }
+          globalWordIndex += 1
+          wordInSentenceIndex += 1
+          flatWords.push(wItem)
+          words.push(wItem)
+        }
       }
     }
   }
@@ -150,12 +276,7 @@ export function splitStoryParagraphSentences(rawText: string): {
 
     for (const p of rawParagraphs) {
       const paragraphIndex = paragraphCounter++
-      const parts =
-        p
-          .split(/(?<=[.!?])\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean) ?? []
-      const sentenceTexts = parts.length > 0 ? parts : [p]
+      const sentenceTexts = splitSentencesRespectingMath(p)
       const pSentences: StorySentence[] = sentenceTexts.map((sText) => {
         const sIdx = globalIndex
         const { words, nextGlobalWordIndex } = tokenizeSentenceWords(
@@ -184,7 +305,7 @@ export function splitStoryParagraphSentences(rawText: string): {
     }
   }
 
-  const addProseChunk = (proseChunk: string) => {
+  const addProseWithoutDisplayMath = (proseChunk: string) => {
     const lines = proseChunk.split('\n')
     let buf: string[] = []
     let i = 0
@@ -214,6 +335,26 @@ export function splitStoryParagraphSentences(rawText: string): {
     }
     if (buf.length > 0) {
       addPlainParagraphs(buf.join('\n'))
+    }
+  }
+
+  const addProseChunk = (proseChunk: string) => {
+    const normalizedChunk = normalizeLatexDelimiters(proseChunk)
+    const displayMathRe = /\$\$([\s\S]*?)\$\$/g
+    let lastMathIdx = 0
+    let mMatch: RegExpExecArray | null
+    while ((mMatch = displayMathRe.exec(normalizedChunk)) !== null) {
+      if (mMatch.index > lastMathIdx) {
+        addProseWithoutDisplayMath(normalizedChunk.slice(lastMathIdx, mMatch.index))
+      }
+      const latex = (mMatch[1] || '').trim()
+      if (latex.length > 0) {
+        blocks.push({ type: 'math', latex })
+      }
+      lastMathIdx = mMatch.index + mMatch[0].length
+    }
+    if (lastMathIdx < normalizedChunk.length) {
+      addProseWithoutDisplayMath(normalizedChunk.slice(lastMathIdx))
     }
   }
 

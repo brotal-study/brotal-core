@@ -31,6 +31,7 @@ import {
   type ExamRouteResponse,
   type ExamRouteStep,
 } from '../../api/study'
+import MathText from '../common/MathText'
 import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 
 interface Props {
@@ -483,7 +484,7 @@ export default function ExamRouteModal({
                         </span>
                       </div>
                       <p className="text-sm font-medium leading-snug text-slate-900 dark:text-slate-100">
-                        {q.question}
+                        <MathText text={q.question} />
                       </p>
                       <textarea
                         rows={3}
@@ -541,7 +542,7 @@ export default function ExamRouteModal({
                         {dayCheckResult.passed ? 'Control aprobado' : 'Necesita refuerzo'}
                       </div>
                       <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-                        {dayCheckResult.summary}
+                        <MathText text={dayCheckResult.summary} />
                       </p>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
                         Evaluado por: <span className="font-mono">{dayCheckResult.provider}</span>
@@ -572,7 +573,7 @@ export default function ExamRouteModal({
                                 </span>
                               </div>
                               <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">
-                                {w.reason}
+                                <MathText text={w.reason} inline />
                               </p>
                             </div>
                             <button

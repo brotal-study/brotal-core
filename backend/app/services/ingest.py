@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,16 +29,22 @@ from app.services import ai_router
 from app.services.ai_router import (
     ALL_VALID_CHALLENGE_TYPES,
     LANGUAGE_CHALLENGE_TYPES,
+    MATH_CHALLENGE_TYPES,
     AiProviderError,
     _fallback_language_story_examples,
     _fallback_story_code_block,
     explanation_style_instruction,
     extract_json_object,
     finalize_eval_prompts,
+    looks_like_code_in_step_derivation,
     normalize_language_interaction_data,
     question_style_instruction,
     sanitize_code_prompt,
     sanitize_dictation_question,
+)
+from app.services.math_verifier import (
+    normalize_eval_prompt_latex,
+    normalize_latex_delimiters,
 )
 from app.services.pack_manager import (
     append_nodes_to_course,
@@ -126,7 +133,7 @@ _R_PATTERNS: list[tuple[re.Pattern[str], int]] = [
 ]
 
 _GENERIC_CODE_TITLE_RE = re.compile(
-    r"\b(?:programaci[oó]n|algoritmos?|estructuras?\s+de\s+datos|bases?\s+de\s+datos|java|sql|python|poo|orientada\s+a\s+objetos|rstudio|lenguaje\s+r|con\s+r|estad[ií]stica\s+computacional)\b",
+    r"\b(?:programaci[oó]n|algoritmos?|estructuras?\s+de\s+datos|bases?\s+de\s+datos|java|sql|python|poo|orientada\s+a\s+objetos|rstudio|lenguaje\s+r|con\s+r)\b",
     re.IGNORECASE,
 )
 
@@ -157,13 +164,75 @@ _ENGLISH_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"\b(?:fill\s+in\s+the\s+blanks?|complete\s+the\s+sentences?)\b", re.IGNORECASE), 3),
 ]
 
+_MATH_CODE_RE = re.compile(
+    r"^(?:(?:MAT|FIS|EST|ECO|FIN)[-_\s]*\d+[A-Z0-9-]*|INF313[26]|INF2121)$",
+    re.IGNORECASE,
+)
+_MATH_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"c[aá]lculo|[aá]lgebra(?:\s+lineal)?|ecuaciones?\s+diferenciales?|matem[aá]ticas?(?:\s+discretas?)?"
+    r"|f[ií]sica|mec[aá]nica|electromagnetismo|termodin[aá]mica"
+    r"|econom[ií]a|finanzas|ingenier[ií]a\s+econ[oó]mica|evaluaci[oó]n\s+de\s+proyectos"
+    r"|optimizaci[oó]n|investigaci[oó]n\s+de\s+operaciones|programaci[oó]n\s+lineal"
+    r"|probabilidades?|estad[ií]stica|inferencia\s+estad[ií]stica|m[eé]todos?\s+num[eé]ricos?|an[aá]lisis\s+num[eé]rico"
+    r")\b",
+    re.IGNORECASE,
+)
+_MATH_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"\$\$[\s\S]{2,}?\$\$"), 5),
+    (
+        re.compile(
+            r"\\(?:frac|dfrac|int|sum|prod|lim|sqrt|partial|nabla|infty|begin\{(?:aligned|matrix|pmatrix|bmatrix|cases)\})"
+        ),
+        5,
+    ),
+    # Acronimos financieros en mayuscula exacta para evitar falsos positivos (ej. verbo "van" en espanol)
+    (re.compile(r"\b(?:VAN|TIR|NPV|IRR|WACC|CAPM)\b"), 4),
+    (
+        re.compile(
+            r"\b(?:tasa\s+de\s+descuento|valor\s+actual\s+neto|tasa\s+interna\s+de\s+retorno|flujo\s+de\s+caja|amortizaci[oó]n|inter[eé]s\s+compuesto|anualidad)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (
+        re.compile(
+            r"\b(?:derivada|integral|l[ií]mite|matriz|determinante|autovalor|eigenvalor|vector\s+propio|gradiente|jacobiano|hessiano|laplace|fourier|taylor)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (
+        re.compile(
+            r"\b(?:varianza|desviaci[oó]n\s+est[aá]ndar|esperanza\s+matem[aá]tica|distribuci[oó]n\s+(?:normal|binomial|poisson|exponencial|chi|t\s+de\s+student)|prueba\s+de\s+hip[oó]tesis|hip[oó]tesis\s+nula|p-?valor|intervalo\s+de\s+confianza|regresi[oó]n\s+lineal|covarianza|correlaci[oó]n|teorema\s+de\s+bayes)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (
+        re.compile(
+            r"\b(?:simplex|programaci[oó]n\s+lineal|funci[oó]n\s+objetivo|restricciones?\s+lineales?|dualidad|lagrangiano|multiplicadores?\s+de\s+lagrange|kkt|condiciones?\s+de\s+optimalidad|maximizar|minimizar\s+sujeto\s+a)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (
+        re.compile(
+            r"\b(?:fuerza\s+neta|aceleraci[oó]n|cinem[aá]tica|din[aá]mica|ley\s+de\s+(?:newton|ohm|coulomb|faraday|gauss|kirchhoff)|campo\s+el[eé]ctrico|campo\s+magn[eé]tico|energ[ií]a\s+cin[eé]tica|trabajo\s+mec[aá]nico|momento\s+lineal|torque)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
+    (re.compile(r"(?:^|[\s(])(?:f'\(x\)|dy/dx|df/dx|E\[[A-Z]\]|Var\([A-Z]\)|P\([A-Z]\s*[=<>≤≥])"), 4),
+]
+
 
 def detect_engine_type(
     course_code: str,
     title: str,
     chunks: list[ExtractedChunk] | list[Any],
 ) -> tuple[str, str]:
-    """Detecta de forma liviana ('language_studio', 'en'), ('code_lab', lang) o ('concept_tree', 'text')."""
+    """Detecta de forma liviana ('language_studio', 'en'), ('code_lab', lang), ('math_lab', lang) o ('concept_tree', 'text')."""
     clean_code = course_code.strip()
     clean_title = title.strip()
     header_text = f"{clean_code} {clean_title}".strip()
@@ -191,49 +260,64 @@ def detect_engine_type(
         if pat.search(header_text):
             english_score += weight * 2
 
+    has_math_code = bool(_MATH_CODE_RE.match(clean_code))
+    has_math_title = bool(_MATH_TITLE_RE.search(clean_title))
+    math_score = 0
+    for pat, weight in _MATH_PATTERNS:
+        matches = len(pat.findall(combined))
+        if matches:
+            math_score += weight * min(matches, 4)
+        if pat.search(header_text):
+            math_score += weight * 2
+
     scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0, "r": 0}
+    body_scores: dict[str, int] = {"java": 0, "sql": 0, "python": 0, "c": 0, "r": 0}
 
-    for pat, weight in _JAVA_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["java"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["java"] += weight * 2
-
-    for pat, weight in _SQL_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["sql"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["sql"] += weight * 2
-
-    for pat, weight in _PYTHON_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["python"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["python"] += weight * 2
-
-    for pat, weight in _C_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["c"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["c"] += weight * 2
-
-    for pat, weight in _R_PATTERNS:
-        matches = len(pat.findall(combined))
-        if matches:
-            scores["r"] += weight * min(matches, 4)
-        if pat.search(header_text):
-            scores["r"] += weight * 2
+    lang_pattern_groups: tuple[tuple[str, list[tuple[re.Pattern[str], int]]], ...] = (
+        ("java", _JAVA_PATTERNS),
+        ("sql", _SQL_PATTERNS),
+        ("python", _PYTHON_PATTERNS),
+        ("c", _C_PATTERNS),
+        ("r", _R_PATTERNS),
+    )
+    for lang_key, patterns in lang_pattern_groups:
+        for pat, weight in patterns:
+            matches = len(pat.findall(combined))
+            if matches:
+                scores[lang_key] += weight * min(matches, 4)
+            if pat.search(header_text):
+                scores[lang_key] += weight * 2
+            body_matches = len(pat.findall(body_text))
+            if body_matches:
+                body_scores[lang_key] += weight * min(body_matches, 4)
 
     best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+    best_body_lang, best_body_code_score = max(body_scores.items(), key=lambda kv: kv[1])
     has_title_signal = bool(_GENERIC_CODE_TITLE_RE.search(header_text))
     has_body_title_signal = len(_GENERIC_CODE_TITLE_RE.findall(body_text)) >= 2
 
-    if has_english_code or has_english_title or (english_score >= 6 and english_score > best_score and not has_title_signal):
+    if has_english_code or has_english_title or (
+        english_score >= 6 and english_score > best_score and english_score > math_score and not has_title_signal
+    ):
         return ("language_studio", "en")
+
+    # Regla de precedencia cuantitativa (v1.6.0-polish):
+    # 1. Ramos explicitamente de Estadistica, Probabilidad, Matematica, Calculo, Algebra, Fisica, Economia,
+    #    Finanzas u Optimizacion (por codigo MAT/FIS/EST/ECO/FIN/INF2121/INF3132/INF3136 o titulo) -> math_lab,
+    #    preservando el lenguaje auxiliar ('r', 'python', etc.) si el cuerpo contiene codigo real.
+    if has_math_code or has_math_title:
+        return ("math_lab", best_body_lang if best_body_code_score >= 3 else "text")
+
+    # 2. Ramos de programacion/CS con senales fuertes de codigo real en el cuerpo -> code_lab.
+    if best_body_code_score >= 6:
+        return ("code_lab", best_body_lang)
+
+    # 3. Ramos sin codigo/titulo cuantitativo explicito pero con densidad matematica >= 6 -> math_lab.
+    if math_score >= 6:
+        body_has_code = best_body_code_score >= 4 or (
+            best_body_code_score >= 3 and _text_contains_code_signals(body_text, best_body_lang)
+        )
+        return ("math_lab", best_body_lang if body_has_code else "text")
 
     if best_score >= 4 or has_title_signal or (best_score >= 3 and has_body_title_signal):
         if best_score == 0:
@@ -242,7 +326,7 @@ def detect_engine_type(
                 best_lang = "sql"
             elif "python" in low_header:
                 best_lang = "python"
-            elif re.search(r"\b(?:rstudio|lenguaje\s+r|con\s+r|inf2121)\b", low_header):
+            elif re.search(r"\b(?:rstudio|lenguaje\s+r|con\s+r)\b", low_header):
                 best_lang = "r"
             elif "estructura de datos" in low_header or "estructuras de datos" in low_header:
                 best_lang = "c" if " c " in f" {low_header} " else "java"
@@ -319,6 +403,56 @@ def _classify_ingest_error(exc: Exception) -> str:
     return f"{kind}: {short_msg}"
 
 
+_TRAILING_CONNECTOR_RE = re.compile(
+    r"\s+(?:y|e|o|u|de|del|la|el|los|las|en|con|por|para|al|a|and|of|in|for|with|to|the)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text or "") if unicodedata.category(ch) != "Mn"
+    )
+
+
+def _normalize_title_key(title: str) -> str:
+    folded = _strip_accents(title).lower()
+    folded = re.sub(r"[^a-z0-9]+", " ", folded)
+    return re.sub(r"\s+", " ", folded).strip()
+
+
+def _truncate_clean(text: str, max_len: int) -> str:
+    """Trunca `text` a <= `max_len` caracteres cortando en limite de palabra (nunca a mitad de palabra)."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if max_len <= 0 or len(cleaned) <= max_len:
+        return cleaned
+    if cleaned[max_len].isspace() or cleaned[max_len] in ",;:.!?)]}":
+        candidate = cleaned[:max_len].rstrip(" ,;:-·/(")
+    else:
+        cut = cleaned.rfind(" ", 0, max_len)
+        if cut > 0:
+            candidate = cleaned[:cut].rstrip(" ,;:-·/(")
+        else:
+            candidate = cleaned[:max_len].rstrip(" ,;:-·/(")
+    if candidate:
+        trimmed = _TRAILING_CONNECTOR_RE.sub("", candidate).rstrip(" ,;:-·/(")
+        if len(trimmed) >= 8:
+            candidate = trimmed
+    return candidate or cleaned[:max_len]
+
+
+def _node_block_key(node: dict[str, Any]) -> str:
+    nid = str(node.get("id") or "").strip()
+    m_id = re.match(r"^(B\d+)_", nid, re.IGNORECASE)
+    if m_id:
+        return m_id.group(1).upper()
+    blk = str(node.get("block") or "").strip()
+    m_blk = re.match(r"^(Bloque\s+\d+)", blk, re.IGNORECASE)
+    if m_blk:
+        return _strip_accents(m_blk.group(1)).lower()
+    return _normalize_title_key(blk)
+
+
 _LANGUAGE_SCOPE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
     ("quantifiers/contables", re.compile(r"\b(?:quantifiers?|countable|uncountable|how\s+much|how\s+many|some\s*/\s*any|a\s+lot\s+of)\b", re.IGNORECASE)),
     ("there is/are", re.compile(r"\b(?:there\s+is|there\s+are|there\s+isn'?t|there\s+aren'?t)\b", re.IGNORECASE)),
@@ -335,6 +469,194 @@ _CODE_SCOPE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
     ("herencia/@Override", re.compile(r"\b(?:@Override|extends\s+[A-Z]\w*|implements\s+[A-Z]\w*|super\s*\()\b")),
     ("concurrencia", re.compile(r"\b(?:synchronized|ExecutorService|CompletableFuture)\b")),
 ]
+
+_MATH_SCOPE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
+    ("Z-score / estandarización", re.compile(r"\b(?:z[\s-]*score|puntaje\s+z|estandarizaci[oó]n\s+z|tipificaci[oó]n|scale\s*\()\b", re.IGNORECASE)),
+    ("normalización Min-Max", re.compile(r"\b(?:min[\s-]*max|escalado\s+min[\s-]*max|normalizaci[oó]n\s+min[\s-]*max)\b", re.IGNORECASE)),
+    ("Tukey / IQR", re.compile(r"\b(?:tukey|iqr|rango\s+intercuart[ií]lico|1\.5\s*(?:\*|\\times|x)\s*iqr|cercas?\s+de\s+tukey)\b", re.IGNORECASE)),
+    ("entropía / Shannon", re.compile(r"\b(?:entrop[ií]a|shannon|ganancia\s+de\s+informaci[oó]n|information\s+gain)\b", re.IGNORECASE)),
+    ("regresión lineal / MCO", re.compile(r"\b(?:regresi[oó]n\s+lineal|m[ií]nimos\s+cuadrados|coeficiente\s+de\s+determinaci[oó]n|\blm\s*\()\b", re.IGNORECASE)),
+    ("teorema de Bayes", re.compile(r"\b(?:teorema\s+de\s+bayes|probabilidad\s+a\s+posteriori|verosimilitud|likelihood)\b", re.IGNORECASE)),
+    ("distribución Binomial", re.compile(r"\b(?:binomial|dbinom|pbinom|qbinom|rbinom)\b", re.IGNORECASE)),
+    ("distribución Poisson", re.compile(r"\b(?:poisson|dpois|ppois|qpois|rpois)\b", re.IGNORECASE)),
+    ("distribución Exponencial", re.compile(r"\b(?:distribuci[oó]n\s+exponencial|dexp|pexp|qexp|rexp|falta\s+de\s+memoria)\b", re.IGNORECASE)),
+    ("distribución Normal / Gaussiana", re.compile(r"\b(?:distribuci[oó]n\s+normal|gaussiana|campana\s+de\s+gauss|dnorm|pnorm|qnorm|rnorm)\b", re.IGNORECASE)),
+    ("prueba de hipótesis / p-valor", re.compile(r"\b(?:prueba\s+de\s+hip[oó]tesis|hip[oó]tesis\s+nula|p[\s-]*valor|nivel\s+de\s+significancia|error\s+tipo\s+(?:i|ii|1|2)|t\.test|chisq\.test|shapiro\.test)\b", re.IGNORECASE)),
+    ("intervalo de confianza", re.compile(r"\b(?:intervalos?\s+de\s+confianza|margen\s+de\s+error)\b", re.IGNORECASE)),
+    ("chi-cuadrado / ANOVA", re.compile(r"\b(?:chi[\s-]*cuadrado|chisq|anova|\baov\s*\()\b", re.IGNORECASE)),
+    ("correlación / covarianza", re.compile(r"\b(?:correlaci[oó]n\s+de\s+(?:pearson|spearman)|covarianza|\bcor\.test\s*\()\b", re.IGNORECASE)),
+    ("VAN / TIR", re.compile(r"(?:\b(?:valor\s+actual\s+neto|tasa\s+interna\s+de\s+retorno)\b|\b(?:VAN|TIR|WACC|CAPM)\b)")),
+    ("Simplex / dualidad / KKT", re.compile(r"\b(?:m[eé]todo\s+simplex|programaci[oó]n\s+lineal|dualidad|lagrangiano|multiplicadores?\s+de\s+lagrange|\bkkt\b)\b", re.IGNORECASE)),
+    ("derivadas parciales / integrales", re.compile(r"\b(?:derivadas?\s+parciales?|gradiente|jacobiano|hessiano|integral\s+(?:definida|indefinida|doble|triple)|laplace|fourier|taylor)\b", re.IGNORECASE)),
+    ("PCA / clustering", re.compile(r"\b(?:componentes?\s+principales|\bpca\b|k[\s-]*means|clustering|agrupamiento\s+jer[aá]rquico)\b", re.IGNORECASE)),
+    ("transformación Box-Cox / logarítmica", re.compile(r"\b(?:box[\s-]*cox|transformaci[oó]n\s+logar[ií]tmica|yeo[\s-]*johnson)\b", re.IGNORECASE)),
+    ("imputación / valores faltantes", re.compile(r"\b(?:imputaci[oó]n|valores?\s+faltantes|missing\s+values|na\.rm|is\.na)\b", re.IGNORECASE)),
+    ("asimetría / curtosis", re.compile(r"\b(?:asimetr[ií]a|skewness|curtosis|kurtosis)\b", re.IGNORECASE)),
+    ("bootstrap / Monte Carlo", re.compile(r"\b(?:bootstrap|remuestreo|monte\s+carlo)\b", re.IGNORECASE)),
+]
+
+_GENERIC_SCOPE_WORDS: frozenset[str] = frozenset(
+    {
+        "de", "del", "la", "el", "los", "las", "un", "una", "unos", "unas", "y", "e", "o", "u",
+        "en", "con", "por", "para", "sin", "sobre", "entre", "desde", "hacia", "como", "que",
+        "cual", "cuando", "donde", "este", "esta", "estos", "estas", "ese", "esa", "sus", "su",
+        "datos", "dato", "valor", "valores", "modelo", "modelos", "funcion", "funciones",
+        "variable", "variables", "ejemplo", "ejemplos", "caso", "casos", "calculo", "calculos",
+        "metodo", "metodos", "sistema", "sistemas", "proceso", "procesos", "analisis",
+        "resultado", "resultados", "media", "promedio", "suma", "total", "lista", "tabla",
+        "grafico", "bloque", "taller", "examen", "simulacro", "practica", "practico", "teoria",
+        "teorico", "error", "errores", "paso", "pasos", "regla", "reglas", "forma", "tipo",
+        "tipos", "nivel", "niveles", "orden", "rango", "escala", "medida", "medidas", "grupo",
+        "grupos", "muestra", "muestras", "poblacion", "prueba", "pruebas", "clase", "clases",
+        "objeto", "objetos", "codigo", "script", "vector", "vectores", "matriz", "conjunto",
+        "cambio", "efecto", "causa", "impacto", "problema", "solucion", "respuesta", "pregunta",
+        "concepto", "conceptos", "unidad", "tema", "temas", "parte", "base", "clave", "final",
+        "inicial", "mayor", "menor", "nuevo", "nueva", "primero", "segundo", "tercero",
+        "correcto", "incorrecto", "valido", "invalido", "integrador", "fundamentos",
+        "introduccion", "aplicacion", "aplicaciones", "propiedades", "propiedad", "criterio",
+        "criterios", "tecnica", "tecnicas", "herramienta", "herramientas", "auditoria",
+        "telemetria", "the", "and", "for", "with", "from", "data", "value", "values", "model",
+    }
+)
+
+
+def _extract_distinctive_node_terms(node: dict[str, Any]) -> list[tuple[str, re.Pattern[str]]]:
+    """Extrae conceptos/siglas/frases distintivas de un nodo theory para detectar fugas entre bloques."""
+    title = str(node.get("title") or "")
+    story = str(node.get("story_script") or "")
+    bold_spans = re.findall(r"\*\*([^*\n]{3,60})\*\*", story)
+    code_spans = re.findall(r"`([^`\n]{3,40})`", story)
+
+    candidates: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add_candidate(raw_term: str) -> None:
+        folded = _strip_accents(raw_term).lower().strip(" .,;:()[]{}\"'`")
+        folded = re.sub(r"\s+", " ", folded)
+        if not folded or folded in seen_norm or folded in _GENERIC_SCOPE_WORDS:
+            return
+        words = [w for w in re.split(r"[^a-z0-9]+", folded) if w]
+        if not words:
+            return
+        non_generic = [w for w in words if w not in _GENERIC_SCOPE_WORDS and len(w) >= 3]
+        if not non_generic:
+            return
+        # Para frases multi-palabra exigir >= 2 palabras significativas; para 1 token exigir rasgo tecnico distintivo
+        if len(words) == 1:
+            tok = words[0]
+            if len(tok) < 3 or tok.isdigit():
+                return
+            is_distinctive_single = (
+                "-" in raw_term
+                or "_" in raw_term
+                or "(" in raw_term
+                or (raw_term.isupper() and len(tok) >= 3)
+            )
+            if not is_distinctive_single:
+                return
+        elif len(non_generic) < 2 and "-" not in raw_term:
+            return
+        seen_norm.add(folded)
+        candidates.append(folded)
+
+    # Frases de titulo y negritas
+    for span in [title, *bold_spans]:
+        # Partir por conectores de enumeracion (:, ·, y, /)
+        for piece in re.split(r"[:·/|]|\s+y\s+", span):
+            _add_candidate(piece)
+        # Tokens compuestos con guion o siglas tecnicas en mayuscula (ej. Z-score, Min-Max, IQR, OSPF, BGP)
+        for special in re.findall(r"\b[A-Za-z0-9]+-[A-Za-z0-9-]+\b|\b[A-Z]{3,6}\b", span):
+            _add_candidate(special)
+
+    # Identificadores de funcion/codigo en backticks (ej. scale(), lm(), pbinom())
+    for cspan in code_spans:
+        for fn in re.findall(r"\b[a-zA-Z_][\w.]{2,20}\s*\(", cspan):
+            fn_clean = fn.replace(" ", "")
+            fn_name = fn_clean[:-1].lower()
+            if fn_name not in _GENERIC_SCOPE_WORDS and fn_name not in ("mean", "sum", "len", "max", "min", "print"):
+                folded_fn = _strip_accents(fn_clean).lower()
+                if folded_fn not in seen_norm:
+                    seen_norm.add(folded_fn)
+                    candidates.append(folded_fn)
+
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for cand in candidates[:18]:
+        if cand.endswith("("):
+            pat = re.compile(rf"\b{re.escape(cand[:-1])}\s*\(", re.IGNORECASE)
+        else:
+            escaped = re.escape(cand).replace(r"\ ", r"\s+").replace(r"\-", r"[\s-]+")
+            pat = re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", re.IGNORECASE)
+        compiled.append((cand, pat))
+    return compiled
+
+
+def _build_parent_grounded_prompts(
+    parent_nodes: list[dict[str, Any]],
+    *,
+    practice_title: str,
+    engine_type: str,
+    needed: int,
+    existing_keys: set[str],
+) -> list[dict[str, Any]]:
+    """Genera preguntas de respaldo estrictamente ancladas al story_script de los parent_ids del bloque."""
+    if needed <= 0 or not parent_nodes:
+        return []
+    generated: list[dict[str, Any]] = []
+    for idx in range(needed):
+        parent = parent_nodes[idx % len(parent_nodes)]
+        p_title = str(parent.get("title") or practice_title).strip()
+        p_story = str(parent.get("story_script") or "")
+        # Extraer frase clave real del story_script del padre (sin code blocks)
+        clean_story = re.sub(r"```[\s\S]*?```", " ", p_story)
+        sentences = [
+            re.sub(r"\s+", " ", s).strip()
+            for s in re.split(r"(?<=[.!?])\s+|\n+", clean_story)
+            if len(s.strip()) >= 24
+        ]
+        key_idea = _truncate_clean(sentences[0], 140) if sentences else f"Aplica los fundamentos de {p_title}"
+
+        if engine_type == "math_lab" and idx % 2 == 0:
+            q_text = (
+                f"Planteamiento integrador ({p_title}): a partir de lo estudiado en **{p_title}**, "
+                "deriva y justifica paso a paso la expresión o procedimiento formal indicando supuestos y variables."
+            )
+            item: dict[str, Any] = {
+                "id": f"q_fb_{idx + 1}",
+                "question": q_text,
+                "rubric_points": [
+                    f"Plantea correctamente la relación formal de {p_title}",
+                    f"Justifica cada paso respetando: {key_idea}",
+                ],
+                "challenge_type": "step_derivation",
+                "language": "text",
+                "starter_code": None,
+                "interaction_data": {"variables": ["x"]},
+            }
+        else:
+            q_text = (
+                f"Análisis aplicado ({p_title}): explica cómo aplicarías **{p_title}** en un caso real del bloque "
+                "y qué error de interpretación o supuesto inválido evitarías."
+            )
+            item = {
+                "id": f"q_fb_{idx + 1}",
+                "question": q_text,
+                "rubric_points": [
+                    f"Explica con precisión el mecanismo de {p_title}",
+                    f"Conecta con el criterio clave del bloque: {key_idea}",
+                ],
+                "challenge_type": "concept",
+                "language": "en" if engine_type == "language_studio" else "text",
+                "starter_code": None,
+                "interaction_data": None,
+            }
+
+        k = ai_router.normalize_prompt_text(item["question"])
+        if k in existing_keys:
+            item["question"] = f"{item['question']} (caso {idx + 1})"
+            k = ai_router.normalize_prompt_text(item["question"])
+        existing_keys.add(k)
+        generated.append(item)
+    return generated
 
 
 def _prompt_combined_text(prompt: dict[str, Any]) -> str:
@@ -355,18 +677,24 @@ def _audit_and_guard_node_scope(
     engine_type: str,
     existing_node_stories: dict[str, str] | None = None,
 ) -> list[str]:
-    """Chequeo ligero post-generacion para detectar y corregir fugas evidentes de alcance antes de persistir."""
+    """Chequeo post-generacion de alcance para todos los motores (theory + aislamiento entre bloques en practice)."""
     if engine_type == "language_studio":
         families = _LANGUAGE_SCOPE_FAMILIES
     elif engine_type == "code_lab":
         families = _CODE_SCOPE_FAMILIES
+    elif engine_type == "math_lab":
+        families = _MATH_SCOPE_FAMILIES
+    elif engine_type == "concept_tree":
+        families = []
     else:
         return []
 
+    node_by_id: dict[str, dict[str, Any]] = {}
     story_by_id: dict[str, str] = dict(existing_node_stories or {})
     for node in nodes:
         nid = str(node.get("id") or "")
         if nid:
+            node_by_id[nid] = node
             story_by_id[nid] = "\n".join(
                 [
                     str(node.get("title") or ""),
@@ -375,26 +703,163 @@ def _audit_and_guard_node_scope(
                 ]
             )
 
+    theory_nodes = [n for n in nodes if str(n.get("branch") or "theory").lower() == "theory"]
+    distinctive_by_theory_id: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+        str(n.get("id") or ""): _extract_distinctive_node_terms(n)
+        for n in theory_nodes
+        if str(n.get("id") or "")
+    }
+
     warnings: list[str] = []
     for node in nodes:
         nid = str(node.get("id") or "")
         title = str(node.get("title") or nid)
         branch = str(node.get("branch") or "theory").lower()
-        allowed_parts = [story_by_id.get(nid, "")]
-        if branch == "practice":
-            for pid in node.get("parent_ids") or []:
-                p_txt = story_by_id.get(str(pid), "")
-                if p_txt:
-                    allowed_parts.append(p_txt)
-        allowed_text = "\n".join(allowed_parts)
-        if not allowed_text.strip():
-            continue
-
         prompts = list(node.get("eval_prompts") or [])
         if not prompts:
             continue
 
-        clean_prompts: list[dict[str, Any]] = []
+        if branch == "practice":
+            parent_ids = [str(pid) for pid in (node.get("parent_ids") or []) if str(pid)]
+            parent_nodes = [node_by_id[pid] for pid in parent_ids if pid in node_by_id]
+            parent_texts = [story_by_id.get(pid, "") for pid in parent_ids if story_by_id.get(pid, "").strip()]
+            parent_allowed_text = "\n".join(parent_texts)
+            parent_allowed_folded = _strip_accents(parent_allowed_text)
+
+            # Determinar bloques permitidos de este nodo practice (desde sus parent_ids o su propio id/block)
+            allowed_block_keys = {_node_block_key(pn) for pn in parent_nodes if _node_block_key(pn)}
+            own_bk = _node_block_key(node)
+            if not allowed_block_keys and own_bk:
+                allowed_block_keys.add(own_bk)
+
+            other_block_theories = [
+                tn
+                for tn in theory_nodes
+                if str(tn.get("id") or "") not in set(parent_ids)
+                and (not allowed_block_keys or _node_block_key(tn) not in allowed_block_keys)
+            ]
+            other_blocks_text = "\n".join(
+                story_by_id.get(str(tn.get("id") or ""), "") for tn in other_block_theories
+            )
+
+            # 1) Familias de dominio ensenadas en OTROS bloques y ausentes en parent_ids
+            foreign_families: list[tuple[str, re.Pattern[str]]] = []
+            if parent_allowed_text.strip() and other_blocks_text.strip():
+                for fam_name, pat in families:
+                    if pat.search(other_blocks_text) and not pat.search(parent_allowed_text):
+                        foreign_families.append((fam_name, pat))
+
+            # 2) Terminos tecnicos distintivos de OTROS bloques ausentes en parent_ids
+            foreign_terms: list[tuple[str, re.Pattern[str]]] = []
+            seen_term_labels: set[str] = set()
+            if parent_allowed_text.strip():
+                for tn in other_block_theories:
+                    for term_label, pat in distinctive_by_theory_id.get(str(tn.get("id") or ""), []):
+                        if term_label in seen_term_labels:
+                            continue
+                        if not pat.search(parent_allowed_folded):
+                            seen_term_labels.add(term_label)
+                            foreign_terms.append((term_label, pat))
+
+            # 3) Compatibilidad con familias ausentes en language_studio / code_lab
+            fallback_allowed = "\n".join([story_by_id.get(nid, ""), parent_allowed_text])
+            strict_family_check = engine_type in ("language_studio", "code_lab")
+
+            clean_prompts: list[dict[str, Any]] = []
+            cross_block_leaked: list[tuple[dict[str, Any], list[str]]] = []
+            soft_family_leaked: list[tuple[dict[str, Any], list[str]]] = []
+
+            for prompt in prompts:
+                p_text = _prompt_combined_text(prompt)
+                p_folded = _strip_accents(p_text)
+                leaked_cross: list[str] = []
+                for fam_name, pat in foreign_families:
+                    if pat.search(p_text):
+                        leaked_cross.append(fam_name)
+                if not leaked_cross:
+                    for term_label, pat in foreign_terms:
+                        if pat.search(p_folded):
+                            leaked_cross.append(term_label)
+                if leaked_cross:
+                    cross_block_leaked.append((prompt, leaked_cross))
+                    continue
+
+                if strict_family_check and fallback_allowed.strip():
+                    soft_fams = [
+                        fam_name
+                        for fam_name, pat in families
+                        if pat.search(p_text) and not pat.search(fallback_allowed)
+                    ]
+                    if soft_fams:
+                        soft_family_leaked.append((prompt, soft_fams))
+                clean_prompts.append(prompt)
+
+            if cross_block_leaked:
+                all_cross_names = sorted({f for _, fams in cross_block_leaked for f in fams})
+                min_required = 1 if len(prompts) <= 2 else min(len(prompts), 3)
+                kept = list(clean_prompts)
+                if len(kept) < min_required:
+                    existing_keys = {
+                        ai_router.normalize_prompt_text(str(cp.get("question") or ""))
+                        for cp in kept
+                    }
+                    replacements = _build_parent_grounded_prompts(
+                        parent_nodes,
+                        practice_title=title,
+                        engine_type=engine_type,
+                        needed=min_required - len(kept),
+                        existing_keys=existing_keys,
+                    )
+                    kept.extend(replacements)
+                if not kept:
+                    # Ultimo resguardo para nunca dejar el nodo vacio si parent_nodes no estaba en memoria
+                    kept = [cross_block_leaked[0][0]]
+                reindexed: list[dict[str, Any]] = []
+                for idx, cp in enumerate(kept, start=1):
+                    item = dict(cp)
+                    item["id"] = f"q{idx}"
+                    reindexed.append(item)
+                node["eval_prompts"] = reindexed
+                msg = (
+                    f"Alcance corregido entre bloques en '{title}' ({nid}): se filtraron {len(cross_block_leaked)} "
+                    f"pregunta(s) con conceptos de otro bloque ({', '.join(all_cross_names[:6])})."
+                )
+                logger.warning(msg)
+                warnings.append(msg)
+            elif soft_family_leaked:
+                all_soft_names = sorted({f for _, fams in soft_family_leaked for f in fams})
+                for prompt, _fams in soft_family_leaked:
+                    rpts = list(prompt.get("rubric_points") or [])
+                    kept_rpts = [
+                        rp
+                        for rp in rpts
+                        if not any(pat.search(str(rp)) and not pat.search(fallback_allowed) for _, pat in families)
+                    ]
+                    if kept_rpts and len(kept_rpts) < len(rpts):
+                        prompt["rubric_points"] = kept_rpts
+                msg = (
+                    f"Alerta de alcance en '{title}' ({nid}): algunas preguntas mencionan temas ausentes "
+                    f"en el story_script permitido ({', '.join(all_soft_names)})."
+                )
+                logger.warning(msg)
+                warnings.append(msg)
+            continue
+
+        # Branch == "theory"
+        allowed_text = story_by_id.get(nid, "")
+        if not allowed_text.strip() or not families:
+            continue
+
+        # En math_lab solo filtrar si la familia ausente pertenece explicitamente a otro nodo theory
+        other_theory_text = ""
+        if engine_type == "math_lab":
+            other_theory_text = "\n".join(
+                story_by_id.get(str(tn.get("id") or ""), "")
+                for tn in theory_nodes
+                if str(tn.get("id") or "") != nid
+            )
+
+        clean_theory_prompts: list[dict[str, Any]] = []
         leaked_entries: list[tuple[dict[str, Any], list[str]]] = []
 
         for prompt in prompts:
@@ -402,25 +867,26 @@ def _audit_and_guard_node_scope(
             leaked_fams = [
                 fam_name
                 for fam_name, pat in families
-                if pat.search(p_text) and not pat.search(allowed_text)
+                if pat.search(p_text)
+                and not pat.search(allowed_text)
+                and (engine_type != "math_lab" or (bool(other_theory_text) and bool(pat.search(other_theory_text))))
             ]
             if leaked_fams:
                 leaked_entries.append((prompt, leaked_fams))
             else:
-                clean_prompts.append(prompt)
+                clean_theory_prompts.append(prompt)
 
         if not leaked_entries:
             continue
 
         all_leaked_names = sorted({f for _, fams in leaked_entries for f in fams})
-        if branch == "theory" and clean_prompts:
-            # Eliminar preguntas con fuga evidente si quedan preguntas limpias del nodo
-            reindexed: list[dict[str, Any]] = []
-            for idx, cp in enumerate(clean_prompts, start=1):
+        if clean_theory_prompts:
+            reindexed_t: list[dict[str, Any]] = []
+            for idx, cp in enumerate(clean_theory_prompts, start=1):
                 item = dict(cp)
                 item["id"] = f"q{idx}"
-                reindexed.append(item)
-            node["eval_prompts"] = reindexed
+                reindexed_t.append(item)
+            node["eval_prompts"] = reindexed_t
             msg = (
                 f"Alcance corregido en '{title}' ({nid}): se descartaron {len(leaked_entries)} "
                 f"pregunta(s) fuera del story_script ({', '.join(all_leaked_names)})."
@@ -428,7 +894,6 @@ def _audit_and_guard_node_scope(
             logger.warning(msg)
             warnings.append(msg)
         else:
-            # Conservar al menos las preguntas pero podar rubric_points con fuga si queda >= 1 criterio limpio
             for prompt, _fams in leaked_entries:
                 rpts = list(prompt.get("rubric_points") or [])
                 kept_rpts = [
@@ -446,6 +911,68 @@ def _audit_and_guard_node_scope(
             warnings.append(msg)
 
     return warnings
+
+
+def _deduplicate_node_titles(nodes: list[dict[str, Any]]) -> list[str]:
+    """Desambigua deterministicamente titulos duplicados entre bloques usando foco de parent_ids o bloque."""
+    by_norm: dict[str, list[dict[str, Any]]] = {}
+    node_by_id = {str(n.get("id") or ""): n for n in nodes if str(n.get("id") or "")}
+    for node in nodes:
+        key = _normalize_title_key(str(node.get("title") or ""))
+        if key:
+            by_norm.setdefault(key, []).append(node)
+
+    used_keys: set[str] = {k for k, grp in by_norm.items() if len(grp) == 1}
+    warnings: list[str] = []
+
+    for norm_key, group in by_norm.items():
+        if len(group) < 2:
+            continue
+        for pos, node in enumerate(group, start=1):
+            base_title = str(node.get("title") or "").strip()
+            focus = ""
+            for pid in node.get("parent_ids") or []:
+                pnode = node_by_id.get(str(pid))
+                if pnode is not None:
+                    raw_pt = re.sub(r"^Bloque\s+\d+\s*[·:\-]\s*", "", str(pnode.get("title") or "").strip(), flags=re.IGNORECASE)
+                    if raw_pt and _normalize_title_key(raw_pt) != norm_key:
+                        focus = _truncate_clean(raw_pt, 36)
+                        break
+            if not focus:
+                blk = str(node.get("block") or "").strip()
+                blk_clean = re.sub(r"\s*[·:\-]\s*(?:Pr[aá]ctica(?:\s+Integradora)?|Fundamentos)\s*$", "", blk, flags=re.IGNORECASE).strip()
+                focus = _truncate_clean(blk_clean or blk or f"Bloque {pos}", 32)
+
+            candidate = f"{_truncate_clean(base_title, 56)} · {focus}" if focus else f"{base_title} ({pos})"
+            cand_key = _normalize_title_key(candidate)
+            if cand_key in used_keys:
+                blk_tag = _node_block_key(node).upper() or f"Parte {pos}"
+                candidate = f"{_truncate_clean(base_title, 52)} · {focus} ({blk_tag})"
+                cand_key = _normalize_title_key(candidate)
+                suffix_n = pos + 1
+                while cand_key in used_keys:
+                    candidate = f"{_truncate_clean(base_title, 52)} ({suffix_n})"
+                    cand_key = _normalize_title_key(candidate)
+                    suffix_n += 1
+            used_keys.add(cand_key)
+            node["title"] = candidate
+        warnings.append(f"Se desambiguaron {len(group)} títulos duplicados para '{group[0].get('title', '').split(' · ')[0]}'.")
+    return warnings
+
+
+def _normalize_nodes_latex(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normaliza delimitadores LaTeX (`\\(...\\)` / `\\[...\\]` -> `$...$` / `$$...$$`) antes de persistir."""
+    for node in nodes:
+        if isinstance(node.get("story_script"), str):
+            node["story_script"] = normalize_latex_delimiters(node["story_script"])
+        if isinstance(node.get("summary"), str):
+            node["summary"] = normalize_latex_delimiters(node["summary"])
+        if isinstance(node.get("eval_prompts"), list):
+            node["eval_prompts"] = [
+                normalize_eval_prompt_latex(p) if isinstance(p, dict) else p
+                for p in node["eval_prompts"]
+            ]
+    return nodes
 
 
 def _infer_existing_course_language(
@@ -1052,6 +1579,154 @@ def _build_fallback_language_studio_prompts(
     return selected
 
 
+def _build_fallback_math_lab_prompts(
+    *,
+    branch: str,
+    title: str,
+    course_title: str,
+    key_phrases: list[str],
+    node_index: int = 1,
+) -> list[dict[str, Any]]:
+    """Construye eval_prompts deterministas para `math_lab` (numeric_solve, step_derivation, math_error, concept)."""
+    p1 = key_phrases[0][:160]
+    p2 = key_phrases[min(1, len(key_phrases) - 1)][:160]
+    idx0 = max(0, node_index - 1)
+
+    numeric_prompt: dict[str, Any] = {
+        "id": "q1",
+        "question": (
+            f"Calcula numéricamente el valor esperado para un caso aplicado de **{title}** en {course_title} "
+            f"(ej. tasa efectiva / razón de cambio con entrada base $x_0 = 100$ y factor $1.25$) mostrando tus pasos."
+        ),
+        "rubric_points": [
+            f"Plantea la ecuación correcta de {title} con sus variables y unidades",
+            "Obtiene el valor numérico final correcto ($125$) dentro de la tolerancia",
+        ],
+        "challenge_type": "numeric_solve",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "expected_value": 125.0,
+            "tolerance_rel": 0.02,
+            "tolerance_abs": 1e-4,
+            "requires_steps": True,
+        },
+    }
+    derivation_prompt: dict[str, Any] = {
+        "id": "q2",
+        "question": (
+            f"Plantea y deriva paso a paso la expresión formal de **{title}** ({course_title}), "
+            "indicando el significado de cada variable y los supuestos del modelo."
+        ),
+        "rubric_points": [
+            p1,
+            f"Justifica cada transformación algebraica o paso lógico en {title}",
+        ],
+        "challenge_type": "step_derivation",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "variables": ["x", "y"],
+        },
+    }
+    error_prompt: dict[str, Any] = {
+        "id": "q3",
+        "question": (
+            f"Revisa la siguiente resolución paso a paso sobre **{title}**: haz clic en el paso que contiene "
+            "el error matemático y escribe la corrección."
+        ),
+        "rubric_points": [
+            "Identifica exactamente el paso donde se rompe la equivalencia matemática",
+            "Propone la expresión corregida con signos y operaciones válidas",
+        ],
+        "challenge_type": "math_error",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": {
+            "steps": [
+                f"Paso 1: Se plantea la relación base de {title}: $y = \\frac{{a}}{{1 + r}}$ con $a = 120$ y $r = 0.20$.",
+                "Paso 2: Al despejar el denominador se multiplica en vez de dividir: $y = 120 \\times 1.20$.",
+                "Paso 3: Se concluye $y = 144$.",
+            ],
+            "error_step_index": 1,
+            "correction_latex": "y = \\frac{120}{1.20} = 100",
+            "allow_no_error": True,
+        },
+    }
+    concept_prompt: dict[str, Any] = {
+        "id": "q4",
+        "question": (
+            f"Discriminación de modelos ({title}): ¿en qué condiciones se aplica este enfoque en {course_title} "
+            "y cuándo fallaría o requeriría otro modelo?"
+        ),
+        "rubric_points": [
+            p2,
+            f"Distingue supuestos de validez e interpretación de resultados en {title}",
+        ],
+        "challenge_type": "concept",
+        "language": "text",
+        "starter_code": None,
+        "interaction_data": None,
+    }
+
+    if branch == "practice":
+        extra_numeric: dict[str, Any] = {
+            "id": "q5",
+            "question": (
+                f"Caso integrador ({title}): si una magnitud crece de $80$ a $100$, calcula la variación porcentual "
+                "relativa expresada como proporción o porcentaje (ej. `25%` o `0.25`)."
+            ),
+            "rubric_points": [
+                "Aplica correctamente la variación relativa $\\frac{V_f - V_i}{V_i}$",
+                "Entrega el valor numérico exacto ($0.25$ o $25\\%$)",
+            ],
+            "challenge_type": "numeric_solve",
+            "language": "text",
+            "starter_code": None,
+            "interaction_data": {
+                "expected_value": 0.25,
+                "tolerance_rel": 0.02,
+                "tolerance_abs": 1e-4,
+                "requires_steps": True,
+            },
+        }
+        extra_deriv: dict[str, Any] = {
+            "id": "q6",
+            "question": (
+                f"Síntesis de examen ({title}): construye la deducción general conectando los supuestos previos "
+                f"de {course_title} y explica cómo verificar la coherencia dimensional o de signo del resultado."
+            ),
+            "rubric_points": [
+                p1,
+                "Verifica signos, dominio o consistencia dimensional del resultado final",
+            ],
+            "challenge_type": "step_derivation",
+            "language": "text",
+            "starter_code": None,
+            "interaction_data": {
+                "variables": ["x", "r", "t"],
+            },
+        }
+        selected = [
+            numeric_prompt,
+            error_prompt,
+            derivation_prompt,
+            concept_prompt,
+            extra_numeric,
+            extra_deriv,
+        ]
+    elif idx0 % 3 == 0:
+        selected = [numeric_prompt, derivation_prompt, concept_prompt]
+    elif idx0 % 3 == 1:
+        selected = [derivation_prompt, error_prompt, concept_prompt]
+    else:
+        selected = [numeric_prompt, error_prompt, derivation_prompt]
+
+    for q_idx, item in enumerate(selected, start=1):
+        item["id"] = f"q{q_idx}"
+    return selected
+
+
 def _normalize_prompt_item(
     raw_prompt: dict[str, Any],
     *,
@@ -1078,13 +1753,30 @@ def _normalize_prompt_item(
         raw_lang = "en"
     if engine_type == "language_studio" or challenge_type in LANGUAGE_CHALLENGE_TYPES:
         language = "en"
+    elif challenge_type in MATH_CHALLENGE_TYPES:
+        language = "text"
     elif raw_lang in _ALL_PROMPT_LANGUAGES:
         language = raw_lang
     else:
-        language = default_language if engine_type == "code_lab" else "text"
+        language = (
+            default_language
+            if (
+                engine_type == "code_lab"
+                or (
+                    engine_type == "math_lab"
+                    and challenge_type in ("trace", "debug", "implement")
+                    and default_language in _CODE_LANGUAGES
+                )
+            )
+            else "text"
+        )
 
     starter_raw = raw_prompt.get("starter_code")
-    if isinstance(starter_raw, str) and challenge_type not in LANGUAGE_CHALLENGE_TYPES:
+    if (
+        isinstance(starter_raw, str)
+        and challenge_type not in LANGUAGE_CHALLENGE_TYPES
+        and challenge_type not in MATH_CHALLENGE_TYPES
+    ):
         starter_code: str | None = starter_raw.strip()
     else:
         starter_code = None
@@ -1118,6 +1810,13 @@ def _normalize_prompt_item(
         node_title=node_title,
         idx=max(0, p_idx - 1),
     )
+    if (
+        challenge_type == "step_derivation"
+        and isinstance(interaction_data, dict)
+        and looks_like_code_in_step_derivation(str(interaction_data.get("expected_latex") or ""))
+    ):
+        challenge_type = "concept"
+        interaction_data = None
     if challenge_type == "dictation" and isinstance(interaction_data, dict):
         clean_question = sanitize_dictation_question(
             clean_question, str(interaction_data.get("audio_text") or "")
@@ -1268,7 +1967,7 @@ def extract_chunks_from_bytes(filename: str, data: bytes) -> list[ExtractedChunk
                         lines.append(t)
             txt = _clean_text("\n".join(lines))
             if txt and sum(1 for c in txt if c.isalnum()) >= 3:
-                clean_slide_title = _sanitize_title(title_text[:60], "")
+                clean_slide_title = _sanitize_title(_truncate_clean(title_text, 60), "")
                 sec = f"Slide {idx}: {clean_slide_title}" if clean_slide_title else f"Slide {idx}"
                 chunks.append(
                     ExtractedChunk(
@@ -1303,7 +2002,7 @@ def extract_chunks_from_bytes(filename: str, data: bytes) -> list[ExtractedChunk
                         )
                     current_lines = []
                 sec_idx += 1
-                current_title = _sanitize_title(t[:80], f"Seccion {sec_idx}")
+                current_title = _sanitize_title(_truncate_clean(t, 80), f"Seccion {sec_idx}")
             else:
                 current_lines.append(t)
                 if sum(len(x) for x in current_lines) >= 2500:
@@ -1371,13 +2070,13 @@ def extract_chunks_from_bytes(filename: str, data: bytes) -> list[ExtractedChunk
         else:
             for idx, part in enumerate(parts, start=1):
                 first_line, _, rest = part.partition("\n")
-                raw_heading = re.sub(r"^#{1,3}\s*", "", first_line).strip()[:80]
+                raw_heading = _truncate_clean(re.sub(r"^#{1,3}\s*", "", first_line).strip(), 80)
                 body = _clean_text(rest if rest.strip() else first_line)
                 if sum(1 for c in body if c.isalnum()) < 3:
                     continue
                 if not _is_valid_title(raw_heading):
                     first_body_line = next((ln.strip() for ln in body.splitlines() if _is_valid_title(ln)), "")
-                    heading = _sanitize_title(first_body_line[:65], f"Seccion {idx}")
+                    heading = _sanitize_title(_truncate_clean(first_body_line, 65), f"Seccion {idx}")
                 else:
                     heading = _sanitize_title(raw_heading, f"Seccion {idx}")
                 if len(body) <= 3200:
@@ -1452,10 +2151,12 @@ def append_chunks_in_fts(conn: sqlite3.Connection, course_id: str, chunks: list[
 
 
 def _strip_bullet_lists(story: str) -> str:
-    """Convierte cualquier linea con viñetas en prosa fluida preservando bloques de codigo cercados."""
-    lines = story.splitlines()
+    """Convierte cualquier linea con viñetas en prosa fluida preservando bloques de codigo y bloques $$...$$ / \\[...\\]."""
+    normalized = normalize_latex_delimiters(story or "")
+    lines = normalized.splitlines()
     cleaned_lines: list[str] = []
     in_code_block = False
+    in_math_block = False
     for ln in lines:
         stripped = ln.strip()
         if stripped.startswith("```"):
@@ -1463,6 +2164,22 @@ def _strip_bullet_lists(story: str) -> str:
             cleaned_lines.append(stripped)
             continue
         if in_code_block:
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 2) or (
+            stripped.startswith(r"\[") and stripped.endswith(r"\]") and len(stripped) > 4
+        ):
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if (
+            stripped == "$$"
+            or (not in_math_block and stripped.startswith(("$$", r"\[")))
+            or (in_math_block and stripped.endswith(("$$", r"\]")))
+        ):
+            in_math_block = not in_math_block
+            cleaned_lines.append(ln.rstrip())
+            continue
+        if in_math_block:
             cleaned_lines.append(ln.rstrip())
             continue
         if not stripped:
@@ -1639,6 +2356,18 @@ def _build_fallback_story(
             f"y nunca `\"She doesn't studies\"`). Al responder en el examen de {course_title}, verifica primero quién "
             f"es el sujeto y si el sustantivo es contable o incontable."
         )
+    if engine_type == "math_lab":
+        return _strip_bullet_lists(
+            f"En **{title}** dentro de {course_title}, modelamos cuantitativamente las relaciones clave extraídas "
+            f"de tus apuntes: {text_snippet[:440]}. Antes de sustituir valores, identifica con claridad las "
+            f"**variables de entrada**, sus **unidades** y las **condiciones de validez**: {key_phrases[0]}.\n\n"
+            "$$\n"
+            "\\text{Modelo} :\\; y = f(x_1, x_2, \\dots, x_n)\n"
+            "$$\n\n"
+            f"Ejemplo resuelto paso a paso: al aplicar **{title}** en {course_title}, plantea primero la "
+            f"ecuación simbólica completa, sustituye los datos verificando que {key_phrases[1]} y comprueba el "
+            f"**signo**, la **escala** y las **unidades** del resultado final antes de redondear."
+        )
     code_section = (
         f"\n\n{_fallback_story_code_block(title, default_language)}\n\n"
         if engine_type == "code_lab" and _text_contains_code_signals(text_snippet, default_language)
@@ -1740,11 +2469,11 @@ def _fallback_nodes_from_chunks(
         raw_sec = re.sub(r"^(Seccion|Pagina|Slide)\s+\d+[:\s]*", "", sec_title).strip()
         clean_title = _sanitize_title(raw_sec, f"Concepto {i}")
         if is_theory:
-            title = f"{clean_title[:70]}"
+            title = _truncate_clean(clean_title, 70)
         elif engine_type == "language_studio" and i == len(selected):
             title = "Taller Oral · Simulador Speaking e Integración"
         else:
-            title = f"Taller Practico: {clean_title[:58]}"
+            title = f"Taller Practico: {_truncate_clean(clean_title, 58)}"
 
         key_phrases = [
             s.strip().rstrip(".")
@@ -1774,6 +2503,14 @@ def _fallback_nodes_from_chunks(
 
         if engine_type == "language_studio":
             eval_prompts = _build_fallback_language_studio_prompts(
+                branch=branch,
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=i,
+            )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
                 branch=branch,
                 title=title,
                 course_title=course_title,
@@ -2208,6 +2945,52 @@ def _language_studio_architect_rules() -> str:
     )
 
 
+def _math_lab_architect_rules(default_language: str) -> str:
+    hybrid_clause = (
+        f"- NODO HIBRIDO OPCIONAL (lenguaje detectado: `{default_language}`): Si y SOLO SI los chunks de un nodo "
+        f"contienen codigo real en `{default_language}`, puedes incluir como maximo 1 reto opcional de codigo "
+        f"(`\"challenge_type\": \"debug\" | \"implement\" | \"trace\"`, `\"language\": \"{default_language}\"`) junto a "
+        f"los retos matematicos. PROHIBIDO inventar codigo o retos de programacion en nodos cuyos apuntes no tengan codigo real.\n"
+        if default_language in _CODE_LANGUAGES
+        else "- PROHIBIDO ABSOLUTO inventar bloques de codigo o retos de programacion (`debug`/`implement`/`trace`): este ramo es cuantitativo puro (`\"language\": \"text\"`, `\"starter_code\": null`).\n"
+    )
+    return (
+        "\nMODO ESPECIAL `math_lab` ACTIVO (Matematicas / Estadistica / Fisica / Economia y Finanzas / Optimizacion):\n"
+        "- EJEMPLOS RESUELTOS PASO A PASO Y FORMULAS LATEX EN `story_script` (SOLO EN `branch: \"theory\"`):\n"
+        "  * Explica cada tema combinando intuicion + ecuacion formal en bloque `$$...$$` + 1 ejemplo numérico o algebraico resuelto paso a paso "
+        "que muestre que significa cada variable, sus unidades y la trampa tipica de signo, escala o despeje.\n"
+        "  * USA EXCLUSIVAMENTE `$...$` para expresiones matematicas inline y `$$...$$` para ecuaciones centrales "
+        "(PROHIBIDO usar `\\(...\\)` o `\\[...\\]`). Escribe montos monetarios normalmente (ej. `$100.000`, `$120.000`) sin encerrar prosa dentro de `$`.\n"
+        "  * PROHIBIDO mezclar comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` `` "
+        "(los backticks son SOLO para sintaxis real de programacion, nunca para formulas matematicas).\n"
+        "  * PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, `challenge_type`) en texto visible al estudiante.\n"
+        "  * Cuando convenga comparar modelos, formulas o distribuciones, incluye 1 tabla Markdown compacta.\n"
+        "- ARQUITECTURA Y CUOTAS MINIMAS DE RETOS (`eval_prompts`, `\"language\": \"text\"`, `\"starter_code\": null`):\n"
+        "  * En `branch: \"theory\"` (2 a 3 `eval_prompts`): incluye AL MENOS 1 reto estructurado (`numeric_solve`, `step_derivation` o `math_error`) "
+        "combinado con `concept` (discriminacion de modelos: cuando aplica un metodo vs otro, supuestos e interpretacion).\n"
+        "  * En `branch: \"practice\"` (Taller / Simulacro de Certamen): `story_script` es SOLO un briefing de 2 a 4 lineas "
+        "y genera **5 a 8 `eval_prompts`** con AL MENOS 3 retos estructurados (>= 50%) combinando `numeric_solve`, `step_derivation` y `math_error`, y MAXIMO 2 a 3 `concept`.\n"
+        "- CONTRATO DE `interaction_data` Y REGLAS DE CALIDAD:\n"
+        "  1. `\"challenge_type\": \"numeric_solve\"` (calculo numerico/estadistico/financiero verificable): DEBE incluir "
+        "`\"interaction_data\": {\"expected_value\": <numero float o int exacto>, \"tolerance_rel\": 0.02, \"tolerance_abs\": 0.0001, "
+        "\"unit\": \"unidad fisica/monetaria opcional ej. CLP, %, m/s\" (usar null u omitir si es adimensional como probabilidad o z-score), \"requires_steps\": true}`. "
+        "OBLIGATORIO usar DATOS NUMERICOS NUEVOS (NUNCA copiar los mismos numeros del ejemplo resuelto de `story_script`).\n"
+        "  2. `\"challenge_type\": \"step_derivation\"` (planteamiento/desarrollo algebraico, probabilistico u optimizacion): "
+        "incluye `\"interaction_data\": {\"expected_latex\": \"expresion o ecuacion matematica pura en LaTeX\", \"variables\": [\"x\", \"r\"]}`. "
+        "PROHIBIDO usar `step_derivation` para pedir comandos de programacion de 1 linea (R/Python/SQL como `p <- p[p > 0]` o `pbinom(...)`) "
+        "y PROHIBIDO mezclar codigo con comandos LaTeX (`-sum(p * \\log_2(p))`) en `expected_latex`/`correction_latex`.\n"
+        "  3. `\"challenge_type\": \"math_error\"` (analisis de error: cazar el paso erroneo y corregirlo): DEBE incluir "
+        "`\"interaction_data\": {\"steps\": [\"Paso 1: <expresion o calculo concreto>\", \"Paso 2: ...\", \"Paso 3: ...\"], \"error_step_index\": <indice 0-based (0=Paso 1, 1=Paso 2...) o null>, "
+        "\"correction_latex\": \"paso corregido en LaTeX puro\", \"allow_no_error\": true}`. "
+        "Cada paso DEBE mostrar expresiones o calculos concretos (NUNCA etiquetas abstractas de 2 palabras como 'Paso 1: Funcion acumulada'); "
+        "PROHIBIDO spoilear el error dentro de `question`; verifica que `error_step_index` (0-based) apunte exactamente al paso defectuoso; "
+        "NUNCA inventes falsedades sobre funciones reales (ej. `var(x)` en R divide por `n-1`, no por `n`).\n"
+        "  4. `\"challenge_type\": \"concept\"` (`\"interaction_data\": null`): discriminacion de modelos, supuestos, "
+        "interpretacion economica/fisica/estadistica de parametros.\n"
+        f"{hybrid_clause}"
+    )
+
+
 def _generate_nodes_with_ai(
     *,
     course_code: str,
@@ -2231,6 +3014,9 @@ def _generate_nodes_with_ai(
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
         lang_hint = "en"
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
+        lang_hint = default_language if default_language in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
         lang_hint = default_language
@@ -2239,18 +3025,25 @@ def _generate_nodes_with_ai(
         lang_hint = "text"
 
     impl_placeholder = _code_lab_comment_placeholder(lang_hint)
-    prompt_examples_json = (
-        '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
-        '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}},\n'
-        '        {"id": "q3", "question": "Escucha el dictado en ingles y transcribe exactamente lo que oyes.", "rubric_points": ["...", "..."], "challenge_type": "dictation", "language": "en", "starter_code": null, "interaction_data": {"audio_text": "There aren\'t any notebooks on the desk.", "accent": "us", "hint_es": "Cuida la contraccion negativa y el plural."}},\n'
-        '        {"id": "q4", "question": "Translate into natural English: \'Ella estudia todos los dias en la biblioteca.\'", "rubric_points": ["...", "..."], "challenge_type": "translate", "language": "en", "starter_code": null, "interaction_data": null}\n'
-        if engine_type == "language_studio"
-        else (
+    if engine_type == "language_studio":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
+            '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}},\n'
+            '        {"id": "q3", "question": "Escucha el dictado en ingles y transcribe exactamente lo que oyes.", "rubric_points": ["...", "..."], "challenge_type": "dictation", "language": "en", "starter_code": null, "interaction_data": {"audio_text": "There aren\'t any notebooks on the desk.", "accent": "us", "hint_es": "Cuida la contraccion negativa y el plural."}},\n'
+            '        {"id": "q4", "question": "Translate into natural English: \'Ella estudia todos los dias en la biblioteca.\'", "rubric_points": ["...", "..."], "challenge_type": "translate", "language": "en", "starter_code": null, "interaction_data": null}\n'
+        )
+    elif engine_type == "math_lab":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Inviertes $100.000 hoy y recibes $121.000 en 2 anos con tasa $r = 10\\\\%$. Calcula el $VAN$.", "rubric_points": ["Plantea $VAN = -100.000 + \\\\frac{121.000}{(1+0.10)^2}$", "Obtiene $VAN = 0$ CLP"], "challenge_type": "numeric_solve", "language": "text", "starter_code": null, "interaction_data": {"expected_value": 0, "tolerance_rel": 0.02, "tolerance_abs": 0.01, "unit": "CLP", "requires_steps": true}},\n'
+            '        {"id": "q2", "question": "Deriva la funcion $f(x) = 3x^2 + 2x - 5$ paso a paso.", "rubric_points": ["Aplica regla de la potencia", "Obtiene $f\'(x) = 6x + 2$"], "challenge_type": "step_derivation", "language": "text", "starter_code": null, "interaction_data": {"expected_latex": "f\'(x) = 6x + 2", "variables": ["x"]}},\n'
+            '        {"id": "q3", "question": "Identifica el paso erroneo en el calculo del valor presente y corrigelo.", "rubric_points": ["Detecta el error en el Paso 2", "Divide por $(1+r)$ en vez de multiplicar"], "challenge_type": "math_error", "language": "text", "starter_code": null, "interaction_data": {"steps": ["Paso 1: $VP = \\\\frac{110.000}{1+0.10}$", "Paso 2: $VP = 110.000 \\\\times 1.10$", "Paso 3: $VP = 121.000$"], "error_step_index": 1, "correction_latex": "VP = \\\\frac{110.000}{1.10} = 100.000", "allow_no_error": true}}\n'
+        )
+    else:
+        prompt_examples_json = (
             f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
             f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}},\n'
             f'        {{"id": "q3", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "implement", "language": "{lang_hint}", "starter_code": "{impl_placeholder}"}}\n'
         )
-    )
 
     system_prompt = (
         "Eres el Arquitecto Pedagogico de Brotal. Convierte apuntes universitarios en un Arbol de Habilidades "
@@ -2274,8 +3067,14 @@ def _generate_nodes_with_ai(
         "fundamentales con `**negrita**` (ej. `**polimorfismo dinamico**`, `**@Override**`, `**pasa por valor**`).\n"
         "3. CONTRATO ESTRICTO DE COBERTURA EXPLICACION <-> PREGUNTAS: En nodos `theory`, el `story_script` DEBE explicar de "
         "forma explicita y suficiente TODOS los conceptos, sintaxis, anotaciones y `rubric_points` que se evaluaran en "
-        "`eval_prompts` de ese nodo. PROHIBIDO exigir en `eval_prompts` sintaxis, reglas o conceptos que no aparezcan "
-        "explicados en el `story_script` de ESTE nodo (o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`).\n"
+        "`eval_prompts` de ese nodo. PROHIBIDO exigir en `eval_prompts` conceptos, formulas, reglas o sintaxis que no "
+        "aparezcan explicados en el `story_script` de ESTE nodo; y en nodos `practice`, cada pregunta SOLO puede evaluar "
+        "conceptos, formulas o funciones efectivamente explicados en el `story_script` de sus `parent_ids` de ESE MISMO bloque "
+        "(PROHIBIDO copiar preguntas globales del archivo fuente que pertenezcan a secciones de otro bloque o a temas omitidos).\n"
+        "   - PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, "
+        "`challenge_type`) en texto visible al estudiante.\n"
+        "   - Para matematica usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA pongas "
+        "comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``.\n"
         "4. Ningun titulo (`title`) puede ser una linea separadora (`---`, `===`, `***`), ni tener menos de 3 caracteres "
         "alfanumericos, ni repetir subtitulos genericos crudos ('Core Structures', 'Essential Uses', 'Common Spanish-Speaker Traps').\n"
         "5. Los nodos iniciales de los 3 a 4 bloques 'theory' llevan `parent_ids: []`. Los siguientes niveles de cada bloque "
@@ -2387,7 +3186,18 @@ def _generate_nodes_with_ai(
 
             clean_story = _strip_bullet_lists(str(n.get("story_script") or ""))
             if not clean_prompts:
-                if branch == "practice":
+                if engine_type == "math_lab":
+                    clean_prompts = _build_fallback_math_lab_prompts(
+                        branch=branch,
+                        title=safe_title,
+                        course_title=course_title,
+                        key_phrases=[
+                            f"Plantea y resuelve cuantitativamente los conceptos de {safe_title}",
+                            f"Verifica supuestos, unidades y signos en {course_title}",
+                        ],
+                        node_index=idx + 1,
+                    )
+                elif branch == "practice":
                     clean_prompts = _build_fallback_concept_practice_prompts(
                         title=safe_title,
                         course_title=course_title,
@@ -2427,9 +3237,13 @@ def _generate_nodes_with_ai(
                 }
             )
 
+        dedupe_warnings = _deduplicate_node_titles(normalized_nodes)
         scope_warnings = _audit_and_guard_node_scope(normalized_nodes, engine_type=engine_type)
-        if warnings_out is not None and scope_warnings:
-            warnings_out.extend(scope_warnings)
+        if warnings_out is not None:
+            if dedupe_warnings:
+                warnings_out.extend(dedupe_warnings)
+            if scope_warnings:
+                warnings_out.extend(scope_warnings)
         return (normalized_nodes, comp.provider)
     except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         reason = _classify_ingest_error(exc)
@@ -2507,7 +3321,7 @@ def _fallback_batch_nodes_from_chunks(
 
         raw_sec = re.sub(r"^(Seccion|Pagina|Slide)\s+\d+[:\s]*", "", sec_title).strip()
         clean_title = _sanitize_title(raw_sec, f"Bloque {batch_index} · Concepto {t_idx}")
-        title = clean_title[:70]
+        title = _truncate_clean(clean_title, 70)
         block = f"Bloque {batch_index} · Fundamentos"
 
         key_phrases = [
@@ -2538,6 +3352,14 @@ def _fallback_batch_nodes_from_chunks(
 
         if engine_type == "language_studio":
             eval_prompts = _build_fallback_language_studio_prompts(
+                branch="theory",
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=t_idx,
+            )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
                 branch="theory",
                 title=title,
                 course_title=course_title,
@@ -2599,7 +3421,7 @@ def _fallback_batch_nodes_from_chunks(
     p_title = (
         f"Taller Oral Bloque {batch_index} · Integracion"
         if engine_type == "language_studio"
-        else f"Taller Practico Bloque {batch_index}: {clean_p_title[:46]}"
+        else f"Taller Practico Bloque {batch_index}: {_truncate_clean(clean_p_title, 46)}"
     )
     p_id = _next_unique_node_id(f"B{batch_index}_P", 1, used_ids)
     p_key_phrases = [
@@ -2623,6 +3445,14 @@ def _fallback_batch_nodes_from_chunks(
     )
     if engine_type == "language_studio":
         p_prompts = _build_fallback_language_studio_prompts(
+            branch="practice",
+            title=p_title,
+            course_title=course_title,
+            key_phrases=p_key_phrases,
+            node_index=batch_index,
+        )
+    elif engine_type == "math_lab":
+        p_prompts = _build_fallback_math_lab_prompts(
             branch="practice",
             title=p_title,
             course_title=course_title,
@@ -2684,6 +3514,9 @@ def _generate_multipass_nodes_with_ai(
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
         lang_hint = "en"
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
+        lang_hint = default_language if default_language in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
         lang_hint = default_language
@@ -2691,15 +3524,22 @@ def _generate_multipass_nodes_with_ai(
         engine_extra = ""
         lang_hint = "text"
 
-    prompt_examples_json = (
-        '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
-        '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}}\n'
-        if engine_type == "language_studio"
-        else (
+    if engine_type == "language_studio":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Ordena los bloques en ingles y descarta distractores.", "rubric_points": ["...", "..."], "challenge_type": "word_order", "language": "en", "starter_code": null, "interaction_data": {"tiles": ["She", "goes", "to", "university", "every", "morning"], "distractors": ["go", "does"], "hint_es": "3a persona singular en Present Simple"}},\n'
+            '        {"id": "q2", "question": "Detecta y corrige el error tipico de hispanohablante.", "rubric_points": ["...", "..."], "challenge_type": "find_error", "language": "en", "starter_code": null, "interaction_data": {"sentence": "She don\'t study English on Mondays.", "tokens": ["She", "don\'t", "study", "English", "on", "Mondays."], "allow_no_error": true, "error_token": "don\'t", "correction": "doesn\'t"}}\n'
+        )
+    elif engine_type == "math_lab":
+        prompt_examples_json = (
+            '        {"id": "q1", "question": "Calcula el valor numerico de $VAN$ para una inversion de $100.000 y flujo de $121.000 a $r=10\\\\%$ en 2 periodos.", "rubric_points": ["Plantea correctamente la formula", "Obtiene el valor numerico exacto"], "challenge_type": "numeric_solve", "language": "text", "starter_code": null, "interaction_data": {"expected_value": 0, "tolerance_rel": 0.02, "tolerance_abs": 0.01, "unit": "CLP", "requires_steps": true}},\n'
+            '        {"id": "q2", "question": "Detecta el paso con error en la resolucion del valor presente y corrigelo.", "rubric_points": ["Identifica el Paso 2", "Divide por $(1+r)$ en vez de multiplicar"], "challenge_type": "math_error", "language": "text", "starter_code": null, "interaction_data": {"steps": ["Paso 1: $VP = \\\\frac{110.000}{1+0.10}$", "Paso 2: $VP = 110.000 \\\\times 1.10$", "Paso 3: $VP = 121.000$"], "error_step_index": 1, "correction_latex": "VP = \\\\frac{110.000}{1.10} = 100.000", "allow_no_error": true}},\n'
+            '        {"id": "q3", "question": "Deriva paso a paso la expresion general de $f\'(x)$ para $f(x) = 3x^2 + 2x$.", "rubric_points": ["Aplica regla de la potencia", "Obtiene $f\'(x) = 6x + 2$"], "challenge_type": "step_derivation", "language": "text", "starter_code": null, "interaction_data": {"expected_latex": "f\'(x) = 6x + 2", "variables": ["x"]}}\n'
+        )
+    else:
+        prompt_examples_json = (
             f'        {{"id": "q1", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "concept", "language": "{lang_hint}", "starter_code": null}},\n'
             f'        {{"id": "q2", "question": "...", "rubric_points": ["...", "..."], "challenge_type": "debug", "language": "{lang_hint}", "starter_code": "..."}}\n'
         )
-    )
 
     all_nodes: list[dict[str, Any]] = []
     global_used_ids: set[str] = set()
@@ -2742,10 +3582,15 @@ def _generate_multipass_nodes_with_ai(
             "Marca 3 a 6 conceptos clave con `**negrita**` e incluye 2 a 3 `eval_prompts` estrictamente sobre ese tema.\n"
             "   - En `practice`: PROHIBIDO escribir clase teorica larga en `story_script`; guarda UNICAMENTE un briefing "
             "corto y accionable de 2 a 4 lineas y genera **6 a 8 `eval_prompts` variados e integradores**.\n"
-            "2. CONTRATO ESTRICTO EXPLICACION <-> PREGUNTAS: todo lo evaluado en `eval_prompts` debe estar explicado "
-            "en el `story_script` de ESTE nodo (o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`). "
-            "PROHIBIDO exigir en `eval_prompts` sintaxis, reglas o conceptos ausentes en ese contexto.\n"
-            "3. NO dupliques temas ya cubiertos en bloques previos (revisa el indice de bloques anteriores).\n"
+            "2. CONTRATO ESTRICTO EXPLICACION <-> PREGUNTAS Y AISLAMIENTO POR BLOQUE: todo lo evaluado en `eval_prompts` "
+            "debe estar explicado en el `story_script` de ESTE nodo; en `practice`, cada pregunta SOLO puede evaluar conceptos, "
+            "formulas o funciones efectivamente explicados en el `story_script` de sus `parent_ids` de ESTE MISMO bloque "
+            "(PROHIBIDO copiar preguntas globales del archivo fuente que pertenezcan a secciones de otro bloque o a temas omitidos).\n"
+            "   - PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, "
+            "`challenge_type`) en texto visible al estudiante.\n"
+            "   - Para matematica usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA pongas "
+            "comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``.\n"
+            "3. NO dupliques temas ni titulos (ni en `theory` ni en `practice`) ya cubiertos en bloques previos (revisa el indice de bloques anteriores).\n"
             "4. Ningun titulo puede ser una linea separadora ni repetir subtitulos genericos crudos.\n"
             f"5. Estilo de preguntas: {q_rule} Cada pregunta lleva 2 a 3 `rubric_points` verificables.\n"
             f"{engine_extra}"
@@ -2786,23 +3631,78 @@ def _generate_multipass_nodes_with_ai(
             f"Apuntes del bloque {b_idx}:\n{batch_digest}"
         )
 
+        def _is_retryable_batch_exc(exc_obj: Exception) -> bool:
+            if isinstance(exc_obj, json.JSONDecodeError):
+                return True
+            if isinstance(exc_obj, AiProviderError):
+                low_e = str(exc_obj).lower()
+                if any(
+                    tok in low_e
+                    for tok in (
+                        "429",
+                        "rate limit",
+                        "too many requests",
+                        "quota",
+                        "401",
+                        "403",
+                        "api key",
+                        "ningun proveedor",
+                        "unauthorized",
+                    )
+                ):
+                    return False
+                return any(
+                    tok in low_e
+                    for tok in ("timeout", "timed out", "502", "503", "504", "connection", "temporar", "reset", "eof")
+                )
+            return False
+
         try:
-            comp = ai_router.complete_chat(
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                preferred_provider=preferred_provider,
-                json_mode=True,
-                temperature=0.35,
-                max_tokens=6144,
-                timeout=90.0,
-                allow_small_fallback=False,
-            )
-            parsed = extract_json_object(comp.text)
-            raw_nodes = parsed.get("nodes")
-            if not isinstance(raw_nodes, list) or len(raw_nodes) < 2:
-                raise ValueError(f"El LLM devolvio menos de 2 nodos para el bloque {b_idx}")
+            comp = None
+            parsed = None
+            raw_nodes = None
+            for attempt_idx in range(2):
+                try:
+                    attempt_messages = [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": (
+                                user_prompt
+                                if attempt_idx == 0
+                                else (
+                                    f"{user_prompt}\n\nIMPORTANTE: El intento anterior devolvio JSON invalido. "
+                                    "Responde UNICAMENTE JSON estricto y completo escapando barras LaTeX como `\\\\`."
+                                )
+                            ),
+                        },
+                    ]
+                    comp = ai_router.complete_chat(
+                        attempt_messages,
+                        preferred_provider=preferred_provider,
+                        json_mode=True,
+                        temperature=0.35 if attempt_idx == 0 else 0.2,
+                        max_tokens=6144,
+                        timeout=90.0,
+                        allow_small_fallback=False,
+                    )
+                    parsed = extract_json_object(comp.text)
+                    raw_nodes = parsed.get("nodes")
+                    if not isinstance(raw_nodes, list) or len(raw_nodes) < 2:
+                        raise ValueError(f"El LLM devolvio menos de 2 nodos para el bloque {b_idx}")
+                    break
+                except (AiProviderError, ValueError, KeyError, TypeError, json.JSONDecodeError) as retry_exc:
+                    if attempt_idx == 0 and _is_retryable_batch_exc(retry_exc):
+                        logger.warning(
+                            "Ingesta multi-pasada %s — Lote %d/%d fallo transitoriamente (%s); reintentando 1 vez.",
+                            course_code,
+                            b_idx,
+                            total_batches,
+                            _classify_ingest_error(retry_exc),
+                        )
+                        continue
+                    raise
+            assert comp is not None and isinstance(raw_nodes, list)
 
             capped_raw = raw_nodes[:6]
             raw_to_assigned: dict[str, str] = {}
@@ -2894,7 +3794,18 @@ def _generate_multipass_nodes_with_ai(
                         )
 
                 if not clean_prompts:
-                    if branch == "practice":
+                    if engine_type == "math_lab":
+                        clean_prompts = _build_fallback_math_lab_prompts(
+                            branch=branch,
+                            title=safe_title,
+                            course_title=course_title,
+                            key_phrases=[
+                                f"Plantea y resuelve cuantitativamente los conceptos de {safe_title}",
+                                f"Verifica supuestos, signos y unidades del bloque {b_idx} en {course_title}",
+                            ],
+                            node_index=n_idx + 1,
+                        )
+                    elif branch == "practice":
                         clean_prompts = _build_fallback_concept_practice_prompts(
                             title=safe_title,
                             course_title=course_title,
@@ -2973,10 +3884,14 @@ def _generate_multipass_nodes_with_ai(
                     {"id": str(bn["id"]), "title": str(bn["title"]), "block": str(bn["block"])}
                 )
 
-    # Fase Reduce / Ensamblado del DAG: cap global de 28 nodos, IDs 100% unicos y parent_ids validos
+    # Fase Reduce / Ensamblado del DAG: cap global de 28 nodos, IDs 100% unicos y parent_ids validos sin cruzar bloques
     assembled = all_nodes[:28]
     final_valid_ids = {str(n["id"]) for n in assembled}
-    first_theory_id = next((str(n["id"]) for n in assembled if n["branch"] == "theory"), None)
+    theory_ids_by_block: dict[str, list[str]] = {}
+    for n in assembled:
+        if n.get("branch") == "theory":
+            bk = _node_block_key(n)
+            theory_ids_by_block.setdefault(bk, []).append(str(n["id"]))
 
     for node in assembled:
         nid = str(node["id"])
@@ -2988,10 +3903,16 @@ def _generate_multipass_nodes_with_ai(
             p_str = str(p)
             if p_str in final_valid_ids and p_str != nid and p_str not in cleaned_parents:
                 cleaned_parents.append(p_str)
-        if node.get("branch") == "practice" and not cleaned_parents and first_theory_id and first_theory_id != nid:
-            cleaned_parents = [first_theory_id]
+        if node.get("branch") == "practice" and not cleaned_parents:
+            same_block_theories = [
+                tid for tid in theory_ids_by_block.get(_node_block_key(node), []) if tid != nid
+            ]
+            if same_block_theories:
+                cleaned_parents = same_block_theories[:3]
         node["parent_ids"] = cleaned_parents
 
+    dedupe_warnings = _deduplicate_node_titles(assembled)
+    warnings.extend(dedupe_warnings)
     scope_warnings = _audit_and_guard_node_scope(assembled, engine_type=engine_type)
     warnings.extend(scope_warnings)
 
@@ -3083,7 +4004,11 @@ def _fallback_append_nodes_from_chunks(
         block = "Bloque Incremental · Teoria" if is_theory else "Bloque Incremental · Practica"
         raw_sec = re.sub(r"^(Seccion|Pagina|Slide)\s+\d+[:\s]*", "", sec_title).strip()
         clean_title = _sanitize_title(raw_sec, f"Tema Incremental {i}")
-        title = f"{clean_title[:70]}" if is_theory else f"Taller Practico: {clean_title[:58]}"
+        title = (
+            _truncate_clean(clean_title, 70)
+            if is_theory
+            else f"Taller Practico: {_truncate_clean(clean_title, 58)}"
+        )
 
         key_phrases = [
             s.strip().rstrip(".")
@@ -3113,6 +4038,14 @@ def _fallback_append_nodes_from_chunks(
 
         if engine_type == "language_studio":
             eval_prompts = _build_fallback_language_studio_prompts(
+                branch=branch,
+                title=title,
+                course_title=course_title,
+                key_phrases=key_phrases,
+                node_index=i,
+            )
+        elif engine_type == "math_lab":
+            eval_prompts = _build_fallback_math_lab_prompts(
                 branch=branch,
                 title=title,
                 course_title=course_title,
@@ -3198,6 +4131,8 @@ def _generate_append_nodes_with_ai(
     q_rule = question_style_instruction(question_style, world_metaphor)
     if engine_type == "language_studio":
         engine_extra = _language_studio_architect_rules()
+    elif engine_type == "math_lab":
+        engine_extra = _math_lab_architect_rules(default_language)
     elif engine_type == "code_lab":
         engine_extra = _code_lab_architect_rules(default_language)
     else:
@@ -3221,8 +4156,13 @@ def _generate_append_nodes_with_ai(
         "5. DESTACADOS VISUALES EN `story_script`: En `theory`, marca entre 3 y 6 conceptos, reglas o palabras clave con `**negrita**`.\n"
         "6. CONTRATO ESTRICTO DE COBERTURA EXPLICACION <-> PREGUNTAS: En `theory`, el `story_script` DEBE explicar explicitamente "
         "todos los conceptos, sintaxis, anotaciones y `rubric_points` evaluados en `eval_prompts` de ese nodo. "
-        "PROHIBIDO exigir en `eval_prompts` conceptos, reglas o sintaxis que no aparezcan en el `story_script` de ESTE nodo "
-        "(o en el `story_script` de sus `parent_ids` si `branch == \"practice\"`).\n"
+        "En `practice`, cada pregunta SOLO puede evaluar conceptos, formulas o funciones efectivamente explicados en el "
+        "`story_script` de sus `parent_ids` de ESE MISMO bloque (PROHIBIDO copiar preguntas globales del archivo fuente "
+        "que pertenezcan a secciones de otro bloque o a temas omitidos).\n"
+        "   - PROHIBIDO mencionar jerga interna del prompt, etiquetas en ingles de plantilla o nombres de campos (`rubric`, `story_script`, `interaction_data`, "
+        "`challenge_type`) en texto visible al estudiante.\n"
+        "   - Para matematica usa EXCLUSIVAMENTE `$...$` y `$$...$$` (PROHIBIDO `\\(...\\)` y `\\[...\\]`) y NUNCA pongas "
+        "comandos LaTeX (`\\ln`, `\\frac`, `\\sum`, `\\log_2`, `\\bar`) dentro de backticks `` `...` ``.\n"
         f"7. Estilo de preguntas: {q_rule} Cada pregunta lleva 2 a 3 `rubric_points` verificables "
         "(2 a 3 en `theory`, 6 a 8 en `practice`).\n"
         f"{engine_extra}"
@@ -3326,19 +4266,31 @@ def _generate_append_nodes_with_ai(
                         node_index=idx + 1,
                     )
             elif not clean_prompts:
-                clean_prompts = [
-                    {
-                        "id": "q1",
-                        "question": f"¿Como explicarias {safe_title} y su conexion con el ramo?",
-                        "rubric_points": [
-                            f"Define la idea principal de {safe_title}",
-                            "Conecta el concepto con un caso practico del ramo",
+                if engine_type == "math_lab":
+                    clean_prompts = _build_fallback_math_lab_prompts(
+                        branch=branch,
+                        title=safe_title,
+                        course_title=course_title,
+                        key_phrases=[
+                            f"Plantea y resuelve cuantitativamente los conceptos de {safe_title}",
+                            f"Verifica supuestos, signos y unidades en {course_title}",
                         ],
-                        "challenge_type": "concept",
-                        "language": default_language if engine_type == "code_lab" else "text",
-                        "starter_code": None,
-                    }
-                ]
+                        node_index=idx + 1,
+                    )
+                else:
+                    clean_prompts = [
+                        {
+                            "id": "q1",
+                            "question": f"¿Como explicarias {safe_title} y su conexion con el ramo?",
+                            "rubric_points": [
+                                f"Define la idea principal de {safe_title}",
+                                "Conecta el concepto con un caso practico del ramo",
+                            ],
+                            "challenge_type": "concept",
+                            "language": default_language if engine_type == "code_lab" else "text",
+                            "starter_code": None,
+                        }
+                    ]
 
             normalized_nodes.append(
                 {
@@ -3396,7 +4348,7 @@ def ingest_local_files(
     mode: Literal["append", "replace"] = "replace",
     explanation_style: str = "narrative",
     question_style: str = "direct",
-    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio"] = "auto",
+    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"] = "auto",
 ) -> dict[str, Any]:
     """Procesa 1..N archivos locales, indexa en FTS5 y reemplaza o agrega nodos al ramo ('replace' | 'append')."""
     if not files:
@@ -3434,8 +4386,11 @@ def ingest_local_files(
 
     detected_engine, detected_lang = detect_engine_type(clean_code, clean_title, all_chunks)
     if engine_type == "language_studio":
-        effective_engine: Literal["concept_tree", "code_lab", "language_studio"] = "language_studio"
+        effective_engine: Literal["concept_tree", "code_lab", "language_studio", "math_lab"] = "language_studio"
         effective_lang = "en"
+    elif engine_type == "math_lab":
+        effective_engine = "math_lab"
+        effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "text"
     elif engine_type == "code_lab":
         effective_engine = "code_lab"
         effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "java"
@@ -3446,6 +4401,9 @@ def ingest_local_files(
         if detected_engine == "language_studio":
             effective_engine = "language_studio"
             effective_lang = "en"
+        elif detected_engine == "math_lab":
+            effective_engine = "math_lab"
+            effective_lang = detected_lang
         elif detected_engine == "code_lab":
             effective_engine = "code_lab"
             effective_lang = detected_lang
@@ -3477,6 +4435,14 @@ def ingest_local_files(
             if existing_row["engine_type"] == "language_studio":
                 effective_engine = "language_studio"
                 effective_lang = "en"
+            elif existing_row["engine_type"] == "math_lab":
+                effective_engine = "math_lab"
+                if detected_lang in _CODE_LANGUAGES:
+                    effective_lang = detected_lang
+                elif existing_lang in _CODE_LANGUAGES:
+                    effective_lang = existing_lang
+                else:
+                    effective_lang = "text"
             elif existing_row["engine_type"] == "code_lab":
                 effective_engine = "code_lab"
                 if detected_lang in _CODE_LANGUAGES:
@@ -3485,7 +4451,11 @@ def ingest_local_files(
                     effective_lang = existing_lang
                 else:
                     effective_lang = "java"
-        elif effective_engine == "code_lab" and detected_lang not in _CODE_LANGUAGES and existing_lang in _CODE_LANGUAGES:
+        elif (
+            effective_engine in ("code_lab", "math_lab")
+            and detected_lang not in _CODE_LANGUAGES
+            and existing_lang in _CODE_LANGUAGES
+        ):
             effective_lang = existing_lang
 
         existing_metaphor = ""
@@ -3533,6 +4503,7 @@ def ingest_local_files(
             existing_node_stories=existing_node_stories,
             warnings_out=append_warnings,
         )
+        new_nodes = _normalize_nodes_latex(new_nodes)
         added_count = append_nodes_to_course(conn, real_course_id, new_nodes)
         conn.execute(
             "UPDATE courses SET engine_type = ?, dominant_language = COALESCE(dominant_language, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
@@ -3632,6 +4603,7 @@ def ingest_local_files(
         fallback_used = provider_used == "local_fallback"
         fallback_batches = [1] if fallback_used else []
 
+    nodes = _normalize_nodes_latex(nodes)
     year_now = datetime.now(UTC).year
     pack_obj = CoursePack(
         schema_version="1.0",
