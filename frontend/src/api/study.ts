@@ -15,7 +15,7 @@ export type ChallengeType =
   | 'categorize'
   | 'find_error'
   | 'dictation'
-export type CodeLanguage = 'java' | 'sql' | 'python' | 'c' | 'en' | 'text'
+export type CodeLanguage = 'java' | 'sql' | 'python' | 'c' | 'r' | 'en' | 'text'
 export type EngineType = 'concept_tree' | 'code_lab' | 'language_studio'
 export type TtsLang = 'en' | 'es'
 export type TtsAccent = 'us' | 'gb' | 'au'
@@ -117,6 +117,7 @@ export interface EvaluateResponse {
   demoted?: boolean
   demotion_warning?: boolean
   questions_upgraded?: boolean
+  updated_eval_prompts?: EvalPrompt[] | null
 }
 
 export interface RegenerateStoryResponse {

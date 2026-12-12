@@ -407,6 +407,10 @@ export default function EvalTab({
   const [phase, setPhase] = useState<Phase>('answering')
   const [covered, setCovered] = useState<Set<string>>(new Set())
   const [result, setResult] = useState<EvaluateResponse | null>(null)
+  const [evaluatedSnapshot, setEvaluatedSnapshot] = useState<{
+    prompts: EvalPrompt[]
+    answers: Record<string, string>
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [regeneratingQuestions, setRegeneratingQuestions] = useState(false)
   const [regenOrigin, setRegenOrigin] = useState<'top' | 'bottom'>('top')
@@ -433,8 +437,10 @@ export default function EvalTab({
         : supportLevel
 
   useEffect(() => {
-    setOrder(shuffled(node.id, node.eval_prompts))
-    setAnswers(buildInitialAnswers(node.eval_prompts))
+    const freshPrompts = dedupeEvalPrompts(node.eval_prompts)
+    setOrder(shuffled(node.id, freshPrompts))
+    setAnswers(buildInitialAnswers(freshPrompts))
+    setCovered(new Set())
   }, [node.id, node.eval_prompts])
 
   const cooling = inCooldown(progress)
@@ -469,16 +475,29 @@ export default function EvalTab({
   )
 
   const evaluateWithAi = async () => {
+    const submittedPrompts = order
+    const submittedAnswers = { ...answers }
     setBusy(true)
     try {
       const res = await onSubmit({
-        answers: order.map((q) => ({ prompt_id: q.id, text: answers[q.id] ?? '' })),
+        answers: submittedPrompts.map((q) => ({ prompt_id: q.id, text: submittedAnswers[q.id] ?? '' })),
       })
+      setEvaluatedSnapshot({ prompts: submittedPrompts, answers: submittedAnswers })
       setResult(res)
       setPhase('result')
     } finally {
       setBusy(false)
     }
+  }
+
+  const handleStartUpgradedQuestions = () => {
+    const freshPrompts = dedupeEvalPrompts(node.eval_prompts)
+    setOrder(shuffled(node.id, freshPrompts))
+    setAnswers(buildInitialAnswers(freshPrompts))
+    setCovered(new Set())
+    setEvaluatedSnapshot(null)
+    setResult(null)
+    setPhase('answering')
   }
 
   const handleRegenerateQuestions = async (source: 'top' | 'bottom' = 'top') => {
@@ -487,6 +506,7 @@ export default function EvalTab({
     try {
       await onRegenerateQuestions()
       setCovered(new Set())
+      setEvaluatedSnapshot(null)
       setResult(null)
       setPhase('answering')
     } finally {
@@ -501,12 +521,15 @@ export default function EvalTab({
   }
 
   const confirmSelfReview = async () => {
+    const submittedPrompts = order
+    const submittedAnswers = { ...answers }
     setBusy(true)
     try {
       const res = await onSubmit({
-        answers: order.map((q) => ({ prompt_id: q.id, text: answers[q.id] ?? '' })),
+        answers: submittedPrompts.map((q) => ({ prompt_id: q.id, text: submittedAnswers[q.id] ?? '' })),
         covered_points: [...covered],
       })
+      setEvaluatedSnapshot({ prompts: submittedPrompts, answers: submittedAnswers })
       setResult(res)
       setPhase('result')
     } finally {
@@ -831,13 +854,14 @@ export default function EvalTab({
           isPractice={isPractice}
           parentNodes={parentNodes}
           onSelectNode={onSelectNode}
-          orderedPrompts={order}
-          answers={answers}
+          orderedPrompts={evaluatedSnapshot?.prompts ?? order}
+          answers={evaluatedSnapshot?.answers ?? answers}
           result={result}
           now={now}
           nextNode={nextNode}
           onSelectNextNode={onSelectNextNode}
           regeneratingQuestions={regeneratingQuestions}
+          onStartUpgradedQuestions={handleStartUpgradedQuestions}
           onRegenerateQuestions={() => handleRegenerateQuestions('bottom')}
           regenOrigin={regenOrigin}
           regenProgress={regenProgress}
@@ -865,6 +889,7 @@ function Result({
   regeneratingQuestions,
   regenOrigin,
   regenProgress,
+  onStartUpgradedQuestions,
   onRegenerateQuestions,
   onBackToStory,
   onAskTutor,
@@ -884,6 +909,7 @@ function Result({
   regeneratingQuestions: boolean
   regenOrigin: 'top' | 'bottom'
   regenProgress: { pct: number; label: string; elapsedSec: number }
+  onStartUpgradedQuestions: () => void
   onRegenerateQuestions: () => Promise<void>
   onBackToStory: () => void
   onAskTutor: (ctx: { prompt: string; banner: string; autoSend?: boolean }) => void
@@ -1013,7 +1039,9 @@ function Result({
         <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/35 dark:text-emerald-200">
           <Sparkles size={14} className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span className="break-words">
-            Preguntas renovadas al siguiente nivel de dificultad para tu próximo repaso.
+            {result.demoted
+              ? 'Preguntas ajustadas al nivel consolidado y sincronizadas para tu próximo intento.'
+              : 'Preguntas renovadas al siguiente nivel de dificultad y sincronizadas para tu próximo repaso.'}
           </span>
         </div>
       )}
@@ -1503,15 +1531,25 @@ function Result({
         <button
           type="button"
           disabled={regeneratingQuestions}
-          onClick={() => void onRegenerateQuestions()}
+          onClick={() => {
+            if (result.questions_upgraded) {
+              onStartUpgradedQuestions()
+            } else {
+              void onRegenerateQuestions()
+            }
+          }}
           className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
         >
           <RefreshCw size={15} />
           {regeneratingQuestions
             ? 'Generando preguntas...'
-            : result.passed
-              ? 'Practicar con preguntas nuevas'
-              : 'Reintentar con preguntas nuevas'}
+            : result.questions_upgraded
+              ? result.passed
+                ? 'Practicar con preguntas del nuevo nivel'
+                : 'Reintentar con preguntas actualizadas'
+              : result.passed
+                ? 'Practicar con preguntas nuevas'
+                : 'Reintentar con preguntas nuevas'}
         </button>
         {!isPractice && (
           <button

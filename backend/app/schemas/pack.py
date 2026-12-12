@@ -22,7 +22,7 @@ ChallengeType = Literal[
     "find_error",
     "dictation",
 ]
-CodeLanguage = Literal["java", "sql", "python", "c", "en", "text"]
+CodeLanguage = Literal["java", "sql", "python", "c", "r", "en", "text"]
 
 _VALID_CHALLENGE_TYPES = {
     "concept",
@@ -37,7 +37,7 @@ _VALID_CHALLENGE_TYPES = {
     "find_error",
     "dictation",
 }
-_VALID_CODE_LANGUAGES = {"java", "sql", "python", "c", "en", "text"}
+_VALID_CODE_LANGUAGES = {"java", "sql", "python", "c", "r", "en", "text"}
 
 
 class EvalPrompt(BaseModel):
@@ -63,6 +63,8 @@ class EvalPrompt(BaseModel):
             low = v.strip().lower()
             if low in ("cpp", "c++"):
                 return "c"
+            if low in ("rlang", "r-lang", "rstudio"):
+                return "r"
             if low in ("english", "eng", "en-us", "en-gb", "en-au"):
                 return "en"
             if low in _VALID_CODE_LANGUAGES:

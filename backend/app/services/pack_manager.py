@@ -71,8 +71,27 @@ def resolve_course_row(conn: sqlite3.Connection, course_id_or_code: str) -> sqli
     return row
 
 
-def install_pack(conn: sqlite3.Connection, pack: dict[str, Any]) -> str:
-    """Valida e instala un CoursePack de forma idempotente y lo deja en estado 'active'."""
+def reset_course_tree_state(conn: sqlite3.Connection, course_id: str) -> None:
+    """Limpia progreso, nodos y caches derivados de un ramo antes de un reemplazo completo."""
+    conn.execute("DELETE FROM node_storyboards WHERE course_id = ?;", (course_id,))
+    conn.execute("DELETE FROM node_cinema_reels WHERE course_id = ?;", (course_id,))
+    conn.execute("DELETE FROM exam_routes WHERE course_id = ?;", (course_id,))
+    conn.execute("DELETE FROM node_progress WHERE course_id = ?;", (course_id,))
+    conn.execute("DELETE FROM course_nodes WHERE course_id = ?;", (course_id,))
+
+
+def install_pack(
+    conn: sqlite3.Connection,
+    pack: dict[str, Any],
+    *,
+    reset_existing: bool = False,
+) -> str:
+    """Valida e instala un CoursePack de forma idempotente y lo deja en estado 'active'.
+
+    Cuando `reset_existing=True` (ej. ingesta local en modo `replace`), limpia
+    explicitamente el progreso (`node_progress`), los nodos previos y los caches derivados
+    (`node_storyboards`, `node_cinema_reels`, `exam_routes`) antes de insertar el nuevo arbol.
+    """
     validated = CoursePack.model_validate(pack)
     course_id = validated.id
     career_id = validated.metadata.career_ids[0] if validated.metadata.career_ids else None
@@ -122,17 +141,20 @@ def install_pack(conn: sqlite3.Connection, pack: dict[str, Any]) -> str:
         ),
     )
 
-    new_node_ids = [n.id for n in validated.nodes]
-    if new_node_ids:
-        placeholders = ",".join("?" for _ in new_node_ids)
-        conn.execute(
-            f"DELETE FROM course_nodes WHERE course_id = ? AND id NOT IN ({placeholders});",
-            (course_id, *new_node_ids),
-        )
-        conn.execute(
-            f"DELETE FROM node_progress WHERE course_id = ? AND node_id NOT IN ({placeholders});",
-            (course_id, *new_node_ids),
-        )
+    if reset_existing:
+        reset_course_tree_state(conn, course_id)
+    else:
+        new_node_ids = [n.id for n in validated.nodes]
+        if new_node_ids:
+            placeholders = ",".join("?" for _ in new_node_ids)
+            conn.execute(
+                f"DELETE FROM course_nodes WHERE course_id = ? AND id NOT IN ({placeholders});",
+                (course_id, *new_node_ids),
+            )
+            conn.execute(
+                f"DELETE FROM node_progress WHERE course_id = ? AND node_id NOT IN ({placeholders});",
+                (course_id, *new_node_ids),
+            )
 
     for node in validated.nodes:
         conn.execute(

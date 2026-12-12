@@ -80,7 +80,26 @@ export const useStudyStore = create<StudyState>()((set, get) => ({
     const tree = get().tree
     if (!tree) throw new Error('Arbol no cargado')
     const res = await apiEvaluate(tree.course_id, nodeId, { ...req, cooldown_mode: get().cooldownMode })
-    set({ tree: { ...tree, progress: { ...tree.progress, [nodeId]: res.progress } } })
+    const currentTree = get().tree ?? tree
+    const upgradedPrompts =
+      res.questions_upgraded && Array.isArray(res.updated_eval_prompts) && res.updated_eval_prompts.length > 0
+        ? res.updated_eval_prompts
+        : null
+    set({
+      tree: {
+        ...currentTree,
+        nodes: upgradedPrompts
+          ? currentTree.nodes.map((n) => (n.id === nodeId ? { ...n, eval_prompts: upgradedPrompts } : n))
+          : currentTree.nodes,
+        progress: { ...currentTree.progress, [nodeId]: res.progress },
+      },
+    })
+    if (res.questions_upgraded && !upgradedPrompts) {
+      const fresh = await getTree(currentTree.course_id).catch(() => null)
+      if (fresh) {
+        set({ tree: fresh })
+      }
+    }
     return res
   },
   regenerateNodeStory: async (nodeId) => {

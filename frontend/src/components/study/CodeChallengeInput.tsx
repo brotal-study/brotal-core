@@ -133,7 +133,9 @@ interface Props {
 export function getLanguageExtension(language?: CodeLanguage | string | null) {
   const normalized = (language ?? 'java').toLowerCase()
   if (normalized === 'sql') return [sql()]
-  if (normalized === 'python') return [python()]
+  if (normalized === 'python' || normalized === 'r' || normalized === 'rlang' || normalized === 'r-lang') {
+    return [python()]
+  }
   if (normalized === 'c' || normalized === 'cpp' || normalized === 'c++') return [cpp()]
   if (normalized === 'java') return [java()]
   return []
