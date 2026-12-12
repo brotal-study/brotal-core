@@ -13,6 +13,7 @@ import {
   Layers,
   RefreshCw,
   ShieldAlert,
+  Sigma,
   Sparkles,
   Trash2,
   Upload,
@@ -290,7 +291,7 @@ export default function IngestModal({
                   role="radio"
                   aria-checked={engineType === 'auto'}
                   onClick={() => setEngineType('auto')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2.5 py-2 text-xs font-medium transition ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2.5 py-2 text-xs font-medium transition sm:col-span-2 ${
                     engineType === 'auto'
                       ? 'border-indigo-600 bg-indigo-50/80 text-indigo-950 dark:border-indigo-500 dark:bg-indigo-950/50 dark:text-indigo-100'
                       : 'border-slate-300 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/50'
@@ -328,6 +329,21 @@ export default function IngestModal({
                 >
                   <Code2 size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
                   <span>Code Lab (código/SQL)</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={engineType === 'math_lab'}
+                  onClick={() => setEngineType('math_lab')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2.5 py-2 text-xs font-medium transition ${
+                    engineType === 'math_lab'
+                      ? 'border-indigo-600 bg-indigo-50/80 text-indigo-950 dark:border-indigo-500 dark:bg-indigo-950/50 dark:text-indigo-100'
+                      : 'border-slate-300 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <Sigma size={13} className="shrink-0 text-violet-600 dark:text-violet-400" />
+                  <span>Math Lab (matemática/finanzas)</span>
                 </button>
 
                 <button
@@ -525,9 +541,11 @@ export default function IngestModal({
                   <strong>
                     {result.engine_type === 'code_lab'
                       ? `Code Lab${result.detected_language && result.detected_language !== 'text' ? ` (${result.detected_language.toUpperCase()})` : ''}`
-                      : result.engine_type === 'language_studio'
-                        ? 'Language Studio (EN)'
-                        : 'Árbol Conceptual'}
+                      : result.engine_type === 'math_lab'
+                        ? `Math Lab${result.detected_language && result.detected_language !== 'text' ? ` (${result.detected_language.toUpperCase()})` : ''}`
+                        : result.engine_type === 'language_studio'
+                          ? 'Language Studio (EN)'
+                          : 'Árbol Conceptual'}
                   </strong>{' '}
                   · IA: <code className="font-mono">{result.provider}</code> · Modo:{' '}
                   <strong>{result.mode === 'append' ? 'Incremental (progreso conservado)' : 'Árbol completo'}</strong>

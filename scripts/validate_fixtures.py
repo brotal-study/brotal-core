@@ -31,7 +31,7 @@ for sem in career["semesters"]:
             check(p in codes, f"career: prerrequisito inexistente {p} en {c['code']}")
 
 check(pack.get("schema_version") == "1.0", "pack: schema_version != 1.0")
-check(pack["engine_type"] in {"concept_tree", "code_lab", "language_studio"}, "pack: engine_type")
+check(pack["engine_type"] in {"concept_tree", "code_lab", "language_studio", "math_lab"}, "pack: engine_type")
 check(pack["course_code"] in codes, "pack: course_code no está en la malla")
 for cid in pack["metadata"]["career_ids"]:
     check(cid == career["id"], f"pack: career_id desconocido {cid}")

@@ -9,6 +9,7 @@ import {
   ArrowUpRight,
   BookOpen,
   Bug,
+  Calculator,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -33,6 +34,7 @@ import {
   RefreshCw,
   SearchCheck,
   Send,
+  Sigma,
   Sparkles,
   Square,
   Terminal,
@@ -59,6 +61,7 @@ import type { QuestionStyle } from '../../api/curriculum'
 import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
 import MarkdownView from '../common/MarkdownView'
+import MathText from '../common/MathText'
 import { ProgressBar, useTimedProgress } from '../common/ProgressIndicator'
 import CodeChallengeInput, {
   getLanguageExtension,
@@ -67,6 +70,7 @@ import CodeChallengeInput, {
   sanitizeDictationQuestion,
   type SupportLevel,
 } from './CodeChallengeInput'
+import { isMathChallenge } from './MathExerciseInput'
 import { formatRemaining, useNow } from './studyUtils'
 
 interface Props {
@@ -160,6 +164,33 @@ function isPromptEditedOrAnswered(q: EvalPrompt, answers: Record<string, string>
         (typeof data.sentence === 'string' && data.sentence.trim().length > 0))
     if (!hasInteractiveTokens) return val.length > 0
     if (val === 'Sin error') return true
+    const marker = 'Corrección:'
+    const markerIdx = val.indexOf(marker)
+    if (markerIdx !== -1) {
+      return val.slice(markerIdx + marker.length).trim().length > 0
+    }
+    return false
+  }
+  if (ct === 'numeric_solve') {
+    const firstLine = val.split('\n')[0] ?? ''
+    const m = firstLine.match(/^Respuesta\s+final\s*:\s*(.*)$/i)
+    if (m) {
+      return (m[1] ?? '').trim().length > 0
+    }
+    return val.length > 0
+  }
+  if (ct === 'step_derivation') {
+    return val.length > 0
+  }
+  if (ct === 'math_error') {
+    const data = q.interaction_data
+    const hasInteractiveSteps =
+      data != null &&
+      typeof data === 'object' &&
+      Array.isArray(data.steps) &&
+      data.steps.length > 0
+    if (!hasInteractiveSteps) return val.length > 0
+    if (/^sin\s+error$/i.test(val)) return true
     const marker = 'Corrección:'
     const markerIdx = val.indexOf(marker)
     if (markerIdx !== -1) {
@@ -777,9 +808,15 @@ export default function EvalTab({
                 key={q.id}
                 className="min-w-0 rounded-md border border-slate-200 p-3 dark:border-slate-700"
               >
-                <legend className="break-words px-1 text-sm font-medium">{cleanQ}</legend>
+                <legend className="break-words px-1 text-sm font-medium">
+                  <MathText text={cleanQ} inline />
+                </legend>
                 <p className="mb-2 whitespace-pre-wrap break-words rounded bg-slate-100 p-2 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  {answers[q.id]?.trim() || 'Sin respuesta'}
+                  {answers[q.id]?.trim() ? (
+                    <MathText text={answers[q.id].trim()} />
+                  ) : (
+                    'Sin respuesta'
+                  )}
                 </p>
                 <ul className="flex flex-col gap-1.5">
                   {q.rubric_points.map((pt, i) => {
@@ -802,7 +839,7 @@ export default function EvalTab({
                             ) : (
                               <CircleX size={14} className="mt-0.5 shrink-0 text-rose-500" />
                             )}
-                            {pt}
+                            <MathText text={pt} inline />
                           </span>
                         </label>
                       </li>
@@ -849,6 +886,7 @@ export default function EvalTab({
       {phase === 'result' && result && (
         <Result
           courseId={effectiveCourseId}
+          engineType={effectiveEngineType}
           ttsAccent={accent}
           nodeTitle={node.title}
           isPractice={isPractice}
@@ -875,6 +913,7 @@ export default function EvalTab({
 
 function Result({
   courseId,
+  engineType = 'concept_tree',
   ttsAccent,
   nodeTitle,
   isPractice,
@@ -895,6 +934,7 @@ function Result({
   onAskTutor,
 }: {
   courseId: string
+  engineType?: string
   ttsAccent: TtsAccent
   nodeTitle: string
   isPractice: boolean
@@ -1053,7 +1093,9 @@ function Result({
             <span className="font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
               Siguiente paso sugerido:{' '}
             </span>
-            <span className="break-words">{result.routing_suggestion}</span>
+            <span className="break-words">
+              <MathText text={result.routing_suggestion} inline />
+            </span>
           </div>
         </div>
       )}
@@ -1169,19 +1211,25 @@ function Result({
               const ct = q.challenge_type ?? 'concept'
               const isCodeEditorChallenge = ct === 'debug' || ct === 'implement'
               const isTraceChallenge = ct === 'trace'
+              const isMathChallengePrompt = isMathChallenge(ct)
               const isLanguageChallenge =
                 ct === 'fill_blank' ||
                 ct === 'translate' ||
                 ct === 'speaking_prompt' ||
                 isInteractiveLanguageChallenge(ct) ||
                 q.language === 'en'
-              const langLabel = (
-                q.language && q.language !== 'text'
-                  ? q.language
-                  : isLanguageChallenge
-                    ? 'en'
-                    : 'java'
-              ).toUpperCase()
+              const isMathFeedbackStyle =
+                isMathChallengePrompt ||
+                (engineType === 'math_lab' && !isCodeEditorChallenge && !isTraceChallenge && !isLanguageChallenge)
+              const langLabel = isMathChallengePrompt
+                ? 'MATH'
+                : (
+                    q.language && q.language !== 'text'
+                      ? q.language
+                      : isLanguageChallenge
+                        ? 'en'
+                        : 'java'
+                  ).toUpperCase()
               const extensions = getLanguageExtension(q.language)
               const rawDictationAudio =
                 ct === 'dictation' &&
@@ -1248,6 +1296,12 @@ function Result({
                             <Bug size={11} />
                           ) : ct === 'trace' ? (
                             <Terminal size={11} />
+                          ) : ct === 'numeric_solve' ? (
+                            <Calculator size={11} />
+                          ) : ct === 'step_derivation' ? (
+                            <Sigma size={11} />
+                          ) : ct === 'math_error' ? (
+                            <SearchCheck size={11} />
                           ) : ct === 'fill_blank' ? (
                             <PenLine size={11} />
                           ) : ct === 'translate' ? (
@@ -1265,21 +1319,27 @@ function Result({
                           ) : (
                             <Code2 size={11} />
                           )}
-                          {ct === 'fill_blank'
-                            ? 'Completar'
-                            : ct === 'translate'
-                              ? 'Redactar en inglés'
-                              : ct === 'speaking_prompt'
-                                ? 'Speaking'
-                                : ct === 'word_order'
-                                  ? 'Ordenar palabras'
-                                  : ct === 'categorize'
-                                    ? 'Categorizar'
-                                    : ct === 'find_error'
-                                      ? 'Encontrar error'
-                                      : ct === 'dictation'
-                                        ? 'Dictado'
-                                        : ct}{' '}
+                          {ct === 'numeric_solve'
+                            ? 'Cálculo numérico'
+                            : ct === 'step_derivation'
+                              ? 'Desarrollo'
+                              : ct === 'math_error'
+                                ? 'Análisis de error'
+                                : ct === 'fill_blank'
+                                  ? 'Completar'
+                                  : ct === 'translate'
+                                    ? 'Redactar en inglés'
+                                    : ct === 'speaking_prompt'
+                                      ? 'Speaking'
+                                      : ct === 'word_order'
+                                        ? 'Ordenar palabras'
+                                        : ct === 'categorize'
+                                          ? 'Categorizar'
+                                          : ct === 'find_error'
+                                            ? 'Encontrar error'
+                                            : ct === 'dictation'
+                                              ? 'Dictado'
+                                              : ct}{' '}
                           · {langLabel}
                         </span>
                       )}
@@ -1299,7 +1359,7 @@ function Result({
                   </div>
 
                   <div className="break-words text-sm font-medium text-slate-900 dark:text-slate-100">
-                    {cleanQuestion}
+                    <MathText text={cleanQuestion} />
                   </div>
 
                   {isTraceChallenge && cleanStarter && (
@@ -1346,7 +1406,11 @@ function Result({
                       </div>
                     ) : (
                       <div className="whitespace-pre-wrap break-words rounded-md border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-200">
-                        {studentAnswer || 'Sin respuesta registrada.'}
+                        {studentAnswer ? (
+                          <MathText text={studentAnswer} renderBareLatex={isMathFeedbackStyle} />
+                        ) : (
+                          'Sin respuesta registrada.'
+                        )}
                       </div>
                     )}
                   </div>
@@ -1380,7 +1444,9 @@ function Result({
                           ) : (
                             <CircleX size={14} className="mt-0.5 shrink-0 text-rose-600 dark:text-rose-400" />
                           )}
-                          <span>{item.point}</span>
+                          <span>
+                            <MathText text={item.point} inline />
+                          </span>
                         </li>
                       ))}
                     </ul>
@@ -1392,7 +1458,7 @@ function Result({
                       Diagnóstico
                     </div>
                     <p className="break-words leading-relaxed text-slate-800 dark:text-slate-200">
-                      {diagnosisText}
+                      <MathText text={diagnosisText} />
                     </p>
                   </div>
 
@@ -1403,7 +1469,9 @@ function Result({
                         <Wrench size={13} />
                         {isLanguageChallenge
                           ? `Correcciones puntuales (${codeFixes.length})`
-                          : `Correcciones línea por línea (${codeFixes.length})`}
+                          : isMathFeedbackStyle
+                            ? `Correcciones paso a paso (${codeFixes.length})`
+                            : `Correcciones línea por línea (${codeFixes.length})`}
                       </div>
                       {codeFixes.map((fix, fIdx) => (
                         <div
@@ -1413,26 +1481,46 @@ function Result({
                           <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                             <div className="flex min-w-0 flex-col gap-1">
                               <span className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">
-                                {isLanguageChallenge ? 'Tu frase' : 'Tu código'}
+                                {isLanguageChallenge
+                                  ? 'Tu frase'
+                                  : isMathFeedbackStyle
+                                    ? 'Tu desarrollo'
+                                    : 'Tu código'}
                               </span>
-                              <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-rose-200 bg-rose-50/80 p-2 font-mono text-[11px] text-rose-950 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200">
-                                {fix.broken_snippet}
-                              </pre>
+                              {isMathFeedbackStyle ? (
+                                <div className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-rose-200 bg-rose-50/80 p-2 text-xs text-rose-950 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200">
+                                  <MathText text={fix.broken_snippet} renderBareLatex />
+                                </div>
+                              ) : (
+                                <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-rose-200 bg-rose-50/80 p-2 font-mono text-[11px] text-rose-950 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200">
+                                  {fix.broken_snippet}
+                                </pre>
+                              )}
                             </div>
                             <div className="flex min-w-0 flex-col gap-1">
                               <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                {isLanguageChallenge ? 'Corrección natural' : 'Cambio necesario'}
+                                {isLanguageChallenge
+                                  ? 'Corrección natural'
+                                  : isMathFeedbackStyle
+                                    ? 'Paso corregido'
+                                    : 'Cambio necesario'}
                               </span>
-                              <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-emerald-200 bg-emerald-50/80 p-2 font-mono text-[11px] text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200">
-                                {fix.fixed_snippet}
-                              </pre>
+                              {isMathFeedbackStyle ? (
+                                <div className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-emerald-200 bg-emerald-50/80 p-2 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200">
+                                  <MathText text={fix.fixed_snippet} renderBareLatex />
+                                </div>
+                              ) : (
+                                <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded border border-emerald-200 bg-emerald-50/80 p-2 font-mono text-[11px] text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200">
+                                  {fix.fixed_snippet}
+                                </pre>
+                              )}
                             </div>
                           </div>
                           <div className="break-words text-xs text-slate-700 dark:text-slate-200">
                             <strong className="font-semibold text-slate-900 dark:text-white">
                               Por qué:{' '}
                             </strong>
-                            {fix.why}
+                            <MathText text={fix.why} inline />
                           </div>
                         </div>
                       ))}
@@ -1493,7 +1581,9 @@ function Result({
               return (
                 <li key={i} className="flex items-start gap-1.5 break-words">
                   <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-500" />{' '}
-                  {cleanedImp || imp}
+                  <span>
+                    <MathText text={cleanedImp || imp} inline />
+                  </span>
                 </li>
               )
             })}

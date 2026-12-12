@@ -204,7 +204,7 @@ async def post_ingest_local(
     world_metaphor: Annotated[str | None, Form()] = None,
     mode: Annotated[Literal["append", "replace"], Form()] = "replace",
     engine_type: Annotated[
-        Literal["auto", "concept_tree", "code_lab", "language_studio"],
+        Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"],
         Form(),
     ] = "auto",
 ) -> dict[str, Any]:

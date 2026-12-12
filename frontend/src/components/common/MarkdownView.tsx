@@ -2,10 +2,13 @@ import { isValidElement, useMemo, useState, type ReactNode } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { oneDark } from '@codemirror/theme-one-dark'
 import ReactMarkdown from 'react-markdown'
+import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
 import { ArrowRight, Check, Copy } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { getLanguageExtension } from '../study/CodeChallengeInput'
+import { preprocessMathMarkdown } from './MathText'
 
 interface Props {
   content: string
@@ -131,12 +134,13 @@ function MarkdownCodeBlock({ code, language }: { code: string; language: string 
 }
 
 export default function MarkdownView({ content, onSelectNode, className = '' }: Props) {
-  const prepared = preprocessNodeLinks(content)
+  const prepared = preprocessMathMarkdown(preprocessNodeLinks(content))
 
   return (
     <div className={`min-w-0 max-w-full break-words text-sm leading-relaxed ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'ignore' }]]}
         components={{
           h1: ({ children }) => (
             <h1 className="mb-2 mt-3 text-base font-bold text-slate-900 first:mt-0 dark:text-slate-100">

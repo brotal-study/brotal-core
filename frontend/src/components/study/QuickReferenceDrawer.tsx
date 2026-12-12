@@ -7,10 +7,12 @@ import {
   Code2,
   ExternalLink,
   Layers,
+  Sigma,
   Tag,
   X,
 } from 'lucide-react'
 import type { PackNode } from '../../api/study'
+import { extractMathBlocks, MathBlock, MathText } from '../common/MathText'
 import { StoryTableCard } from './StoryTab'
 import { extractMarkdownTables } from './useSpeech'
 
@@ -175,6 +177,7 @@ export default function QuickReferenceDrawer({
               {parentNodes.map((parent) => {
                 const isExpanded = Boolean(expandedIds[parent.id])
                 const chips = extractKeyConceptChips(parent.story_script || '')
+                const mathBlocks = extractMathBlocks(parent.story_script || '')
                 const codeBlocks = extractCodeBlocks(parent.story_script || '')
                 const tables = extractMarkdownTables(parent.story_script || '')
                 const askingConfirm = confirmNodeId === parent.id
@@ -201,7 +204,7 @@ export default function QuickReferenceDrawer({
                         </div>
                         {parent.summary && (
                           <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                            {parent.summary}
+                            <MathText text={parent.summary} inline />
                           </p>
                         )}
                       </div>
@@ -224,8 +227,22 @@ export default function QuickReferenceDrawer({
                                   key={idx}
                                   className="rounded-full border border-indigo-200 bg-indigo-50/80 px-2.5 py-0.5 text-xs font-medium text-indigo-900 dark:border-indigo-800/80 dark:bg-indigo-950/60 dark:text-indigo-200"
                                 >
-                                  {chip}
+                                  <MathText text={chip} inline />
                                 </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {mathBlocks.length > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-violet-700 dark:text-violet-300">
+                              <Sigma size={11} />
+                              Formulario rápido
+                            </span>
+                            <div className="flex flex-col gap-1.5">
+                              {mathBlocks.map((formula, mIdx) => (
+                                <MathBlock key={mIdx} latex={formula} className="my-0 text-xs" />
                               ))}
                             </div>
                           </div>
@@ -268,9 +285,9 @@ export default function QuickReferenceDrawer({
                           </div>
                         )}
 
-                        {chips.length === 0 && codeBlocks.length === 0 && (
+                        {chips.length === 0 && codeBlocks.length === 0 && tables.length === 0 && mathBlocks.length === 0 && (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Esta lección no contiene bloques de código ni términos destacados; revisa el resumen superior o abre la clase completa.
+                            Esta lección no contiene fórmulas, bloques de código ni términos destacados; revisa el resumen superior o abre la clase completa.
                           </p>
                         )}
 

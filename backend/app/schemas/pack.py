@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.schemas.career import CourseStatus
 
 BranchType = Literal["theory", "practice"]
-EngineType = Literal["concept_tree", "code_lab", "language_studio"]
+EngineType = Literal["concept_tree", "code_lab", "language_studio", "math_lab"]
 ChallengeType = Literal[
     "concept",
     "trace",
@@ -21,6 +21,9 @@ ChallengeType = Literal[
     "categorize",
     "find_error",
     "dictation",
+    "numeric_solve",
+    "step_derivation",
+    "math_error",
 ]
 CodeLanguage = Literal["java", "sql", "python", "c", "r", "en", "text"]
 
@@ -36,6 +39,9 @@ _VALID_CHALLENGE_TYPES = {
     "categorize",
     "find_error",
     "dictation",
+    "numeric_solve",
+    "step_derivation",
+    "math_error",
 }
 _VALID_CODE_LANGUAGES = {"java", "sql", "python", "c", "r", "en", "text"}
 

@@ -8,6 +8,7 @@ import { oneDark } from '@codemirror/theme-one-dark'
 import {
   ArrowUpDown,
   Bug,
+  Calculator,
   Code2,
   Eye,
   EyeOff,
@@ -20,10 +21,12 @@ import {
   PenLine,
   RotateCcw,
   SearchCheck,
+  Sigma,
   Square,
   Terminal,
   Volume2,
 } from 'lucide-react'
+import MathText from '../common/MathText'
 import { ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 import {
   fetchPhraseTtsBlob,
@@ -36,6 +39,7 @@ import {
 } from '../../api/study'
 import { useAppStore } from '../../store/useAppStore'
 import LanguageExerciseInput from './LanguageExerciseInput'
+import MathExerciseInput, { isMathChallenge } from './MathExerciseInput'
 
 export type SupportLevel = 'guided' | 'transition' | 'exam'
 
@@ -818,6 +822,54 @@ export default function CodeChallengeInput({
     }
   }
 
+  if (isMathChallenge(challengeType)) {
+    const mathBadge =
+      challengeType === 'numeric_solve'
+        ? {
+            label: 'Cálculo numérico',
+            icon: <Calculator size={12} />,
+            cls: 'border border-violet-300 bg-violet-50 text-violet-900 dark:border-violet-700/80 dark:bg-violet-950/50 dark:text-violet-200',
+          }
+        : challengeType === 'step_derivation'
+          ? {
+              label: 'Desarrollo paso a paso',
+              icon: <Sigma size={12} />,
+              cls: 'border border-indigo-300 bg-indigo-50 text-indigo-900 dark:border-indigo-700/80 dark:bg-indigo-950/50 dark:text-indigo-200',
+            }
+          : {
+              label: 'Análisis de error',
+              icon: <SearchCheck size={12} />,
+              cls: 'border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-200',
+            }
+
+    return (
+      <div className="flex min-w-0 flex-col gap-2.5 rounded-md border border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900/60">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${mathBadge.cls}`}
+          >
+            {mathBadge.icon}
+            {mathBadge.label}
+          </span>
+          <span className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            MATH
+          </span>
+        </div>
+
+        <span className="break-words text-sm font-medium text-slate-900 dark:text-slate-100">
+          {index + 1}. <MathText text={cleanQuestion} inline />
+        </span>
+
+        <MathExerciseInput
+          prompt={prompt}
+          index={index}
+          value={value}
+          onChange={onChange}
+        />
+      </div>
+    )
+  }
+
   if (isInteractiveLanguageChallenge(challengeType)) {
     const interactiveBadge =
       challengeType === 'word_order'
@@ -1147,7 +1199,7 @@ export default function CodeChallengeInput({
         </div>
 
         <span className="break-words text-sm font-medium">
-          {index + 1}. {cleanQuestion}
+          {index + 1}. <MathText text={cleanQuestion} inline />
         </span>
 
         <div className="overflow-hidden rounded-md border border-slate-300 text-xs dark:border-slate-700">
@@ -1183,7 +1235,7 @@ export default function CodeChallengeInput({
         </div>
 
         <span className="break-words text-sm font-medium">
-          {index + 1}. {cleanQuestion}
+          {index + 1}. <MathText text={cleanQuestion} inline />
         </span>
 
         {starterCode && (
@@ -1222,7 +1274,7 @@ export default function CodeChallengeInput({
   return (
     <label className="flex min-w-0 flex-col gap-1.5">
       <span className="break-words text-sm font-medium">
-        {index + 1}. {cleanQuestion}
+        {index + 1}. <MathText text={cleanQuestion} inline />
       </span>
       <textarea
         value={value ?? ''}
