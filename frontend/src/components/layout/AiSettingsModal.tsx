@@ -10,6 +10,7 @@ import {
   type ProvidersSettings,
   type QuestionStyle,
 } from '../../api/curriculum'
+import { useAppStore } from '../../store/useAppStore'
 import { useStudyStore } from '../../store/useStudyStore'
 
 interface Props {
@@ -68,6 +69,7 @@ const QUESTION_STYLES: {
 ]
 
 export default function AiSettingsModal({ open, onClose }: Props) {
+  const systemVersion = useAppStore((s) => s.systemVersion)
   const storeExpStyle = useStudyStore((s) => s.explanationStyle)
   const storeQStyle = useStudyStore((s) => s.questionStyle)
   const [settings, setSettings] = useState<ProvidersSettings | null>(null)
@@ -376,21 +378,26 @@ export default function AiSettingsModal({ open, onClose }: Props) {
           {savedMsg && <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">{savedMsg}</p>}
           {errMsg && <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{errMsg}</p>}
 
-          <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              Cerrar
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
-            >
-              {busy ? 'Guardando...' : 'Guardar configuración'}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+              {systemVersion ? `Brotal v${systemVersion.current_version}` : ''}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                Cerrar
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
+              >
+                {busy ? 'Guardando...' : 'Guardar configuración'}
+              </button>
+            </div>
           </div>
         </form>
       </div>

@@ -47,6 +47,18 @@ Entra a la carpeta descomprimida y haz **doble clic** según tu sistema:
 
 La primera vez tardará **1 a 2 minutos** mientras instala los componentes automáticamente. Al terminar, Brotal se abrirá solo en tu navegador (`http://localhost:5173`) y la pantalla de bienvenida te guiará para pegar tu clave gratuita de IA (**Gemini** o **Groq**, o usar **Ollama local**).
 
+### ¿Cómo actualizar Brotal sin perder tu progreso ni tus claves?
+
+Cuando exista una nueva versión, Brotal te avisará de forma discreta en la interfaz (y al abrir el lanzador). Para actualizar en **1 paso**:
+
+1. **Cierra Brotal** si está abierto (presiona una tecla en `iniciar-brotal.bat` o `Ctrl + C` en la terminal).
+2. Ejecuta el actualizador dentro de tu carpeta de Brotal:
+   - **Windows:** doble clic en **`actualizar-brotal.bat`**
+   - **Mac / Linux:** ejecuta **`bash actualizar-brotal.sh`** *(o doble clic en `actualizar-brotal.sh`)*
+3. Vuelve a abrir `iniciar-brotal.bat` / `iniciar-brotal.sh`.
+
+> **Tus datos y API keys siempre están a salvo:** tu progreso, árboles y apuntes (`~/.brotal/brotal.db`) y tus claves de IA (`~/.brotal/.env`) viven fuera del código. El actualizador funciona tanto en descargas **ZIP** como en clones **Git** (`git pull --ff-only`), respalda automáticamente tu base de datos y `.env` antes de actualizar en `~/.brotal/backups/` y conserva intactos tus entornos y archivos locales.
+
 ---
 
 ## Para desarrolladores
@@ -99,15 +111,18 @@ python3 scripts/validate_fixtures.py
 ### Estructura del proyecto
 
 ```text
-iniciar-brotal.bat  Lanzador 1-clic para Windows (verifica Python/Node, crea .venv, levanta app y abre :5173)
-iniciar-brotal.sh   Lanzador 1-clic / 1-comando para Linux y macOS (reutiliza ./brotal)
-brotal              Launcher CLI en 1 comando (producción, --dev y --check)
-backend/            Python 3.11+ · FastAPI · SQLite (FTS5) · Pydantic v2 · edge-tts · pypdf/pptx/docx
-frontend/           Vite · React · TypeScript · Tailwind · @xyflow/react · CodeMirror · lucide-react · zustand
-plugins/            Módulos opcionales (p. ej. pronounce-ipa)
-fixtures/           demo_career.json (CareerManifest) y demo_pack.json (CoursePack)
-scripts/            validate_fixtures.py
-docs/               Contrato técnico y notas de arquitectura
+VERSION                Versión centralizada de Brotal (leída por el backend, los lanzadores y el actualizador)
+iniciar-brotal.bat     Lanzador 1-clic para Windows (verifica Python/Node, avisa si hay actualización y abre :5173)
+iniciar-brotal.sh      Lanzador 1-clic / 1-comando para Linux y macOS (reutiliza ./brotal)
+actualizar-brotal.bat  Actualizador seguro 1-clic para Windows (soporta ZIP y Git, preserva datos y .env)
+actualizar-brotal.sh   Actualizador seguro para Linux y macOS (soporta ZIP y Git, preserva datos y .env)
+brotal                 Launcher CLI en 1 comando (producción, --dev y --check)
+backend/               Python 3.11+ · FastAPI · SQLite (FTS5) · Pydantic v2 · edge-tts · pypdf/pptx/docx
+frontend/              Vite · React · TypeScript · Tailwind · @xyflow/react · CodeMirror · lucide-react · zustand
+plugins/               Módulos opcionales (p. ej. pronounce-ipa)
+fixtures/              demo_career.json (CareerManifest) y demo_pack.json (CoursePack)
+scripts/               validate_fixtures.py y update_brotal.py
+docs/                  Contrato técnico y notas de arquitectura
 ```
 
 ### Probar y contribuir

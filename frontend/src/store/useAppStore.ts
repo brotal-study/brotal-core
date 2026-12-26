@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { getSystemVersion, type SystemVersionInfo } from '../api/client'
 import {
   bulkApproveCareer,
   createManualCourse,
@@ -65,6 +66,10 @@ interface AppState {
   packs: Record<string, PackSummary> // por course_code
   courseProgress: Record<string, CourseProgressSummary> // por course_code
   loadCareer: () => Promise<void>
+
+  // Version instalada y verificacion ligera de actualizaciones
+  systemVersion: SystemVersionInfo | null
+  loadSystemVersion: () => Promise<void>
 }
 
 const initialTheme = (): Theme =>
@@ -239,6 +244,16 @@ export const useAppStore = create<AppState>()((set, get) => ({
         ? { ...st.installedPacks, ...careerDetail.installed_packs }
         : st.installedPacks,
     }))
+  },
+
+  systemVersion: null,
+  loadSystemVersion: async () => {
+    try {
+      const info = await getSystemVersion()
+      set({ systemVersion: info })
+    } catch {
+      // Silencioso si el backend no responde o no hay red
+    }
   },
 }))
 

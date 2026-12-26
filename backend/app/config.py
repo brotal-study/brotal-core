@@ -13,12 +13,30 @@ from pathlib import Path
 
 DEFAULT_BROTAL_HOME = Path.home() / ".brotal"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+GITHUB_REPO = "brotal-study/brotal-core"
 
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
+
+
+def version_file_path() -> Path:
+    return REPO_ROOT / "VERSION"
+
+
+def get_app_version() -> str:
+    """Lee la version centralizada desde el archivo VERSION en la raiz del repo."""
+    path = version_file_path()
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "0.0.0"
+    cleaned = raw.splitlines()[0].strip() if raw else ""
+    if cleaned.lower().startswith("v"):
+        cleaned = cleaned[1:].strip()
+    return cleaned or "0.0.0"
 
 
 def brotal_home() -> Path:
@@ -34,6 +52,10 @@ def db_path() -> Path:
 
 def dotenv_path() -> Path:
     return brotal_home() / ".env"
+
+
+def version_cache_path() -> Path:
+    return brotal_home() / "version_check.json"
 
 
 def tts_cache_dir() -> Path:

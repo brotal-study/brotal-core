@@ -9,9 +9,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import REPO_ROOT
+from app.config import REPO_ROOT, get_app_version
 from app.db.database import init_db
-from app.routers import chat, courses, profile, registry, settings, study
+from app.routers import chat, courses, profile, registry, settings, study, system
 
 
 @asynccontextmanager
@@ -20,7 +20,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Brotal API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Brotal API", version=get_app_version(), lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -40,6 +40,7 @@ def health() -> dict[str, str]:
     return {"status": "ok", "version": app.version}
 
 
+app.include_router(system.router, prefix="/api")
 app.include_router(profile.router, prefix="/api/v1")
 app.include_router(settings.router, prefix="/api/v1")
 app.include_router(registry.router, prefix="/api/v1")
