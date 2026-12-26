@@ -21,6 +21,7 @@ class ProvidersStatus(BaseModel):
 
 class Profile(BaseModel):
     id: int = 1
+    user_id: str = "local"
     display_name: str
     career_id: str | None = None
     curriculum_mode: CurriculumMode = "realistic"

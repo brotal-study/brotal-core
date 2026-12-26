@@ -1,8 +1,7 @@
-"""Router de ramos y packs /api/v1/courses (Issue #3)."""
+"""Router de ramos y packs /api/v1/courses (Issue #3 / multiusuario)."""
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
 from typing import Annotated, Any, Literal
 
@@ -19,7 +18,10 @@ from fastapi import (
 )
 from pydantic import ValidationError
 
-from app.db.database import get_conn
+from app.cloud.auth import CurrentUserDep
+from app.db.adapter import DbConnection, DbRowLike
+from app.db.chunk_store import ChunkSearchStore
+from app.db.database import ensure_user_profile, get_conn
 from app.schemas.career import CourseStatus
 from app.schemas.pack import CourseOut, CoursePatch, ManualCourseCreate
 from app.services.ingest import (
@@ -39,10 +41,10 @@ from app.services.pack_manager import (
 
 router = APIRouter(tags=["courses"])
 
-DbConn = Annotated[sqlite3.Connection, Depends(get_conn)]
+DbConn = Annotated[DbConnection, Depends(get_conn)]
 
 
-def _row_to_course_out(row: sqlite3.Row) -> CourseOut:
+def _row_to_course_out(row: DbRowLike) -> CourseOut:
     meta: dict[str, Any] = {}
     if row["pack_metadata_json"]:
         try:
@@ -72,14 +74,22 @@ def _row_to_course_out(row: sqlite3.Row) -> CourseOut:
     )
 
 
-def _ensure_course_from_career(conn: sqlite3.Connection, course_code: str) -> sqlite3.Row | None:
-    row = resolve_course_row(conn, course_code)
+def _ensure_course_from_career(
+    conn: DbConnection,
+    course_code: str,
+    *,
+    user_id: str,
+) -> DbRowLike | None:
+    row = resolve_course_row(conn, course_code, user_id=user_id)
     if row is not None:
         return row
 
-    prof = conn.execute("SELECT career_id FROM user_profile WHERE id = 1;").fetchone()
+    prof = conn.execute(
+        "SELECT career_id FROM user_profile WHERE user_id = ?;",
+        (user_id,),
+    ).fetchone()
     career_id = prof["career_id"] if prof and prof["career_id"] else load_fixture_career().id
-    manifest = ensure_career_installed(conn, career_id)
+    manifest = ensure_career_installed(conn, career_id, user_id=user_id)
     if manifest is None:
         manifest = load_fixture_career()
 
@@ -90,29 +100,33 @@ def _ensure_course_from_career(conn: sqlite3.Connection, course_code: str) -> sq
                 conn.execute(
                     """
                     INSERT INTO courses (
-                        id, career_id, course_code, title, engine_type, status, source_type, pack_metadata_json
+                        user_id, id, career_id, course_code, title, engine_type, status, source_type, pack_metadata_json
                     )
-                    VALUES (?, ?, ?, ?, 'concept_tree', 'pending', 'local', ?);
+                    VALUES (?, ?, ?, ?, ?, 'concept_tree', 'pending', 'local', ?);
                     """,
-                    (c.code, manifest.id, c.code, c.name, meta),
+                    (user_id, c.code, manifest.id, c.code, c.name, meta),
                 )
                 conn.commit()
-                return resolve_course_row(conn, c.code)
+                return resolve_course_row(conn, c.code, user_id=user_id)
     return None
 
 
 @router.get("/courses", response_model=list[CourseOut])
 def list_courses(
     conn: DbConn,
+    current_user: CurrentUserDep,
     status: Annotated[CourseStatus | None, Query()] = None,
 ) -> list[CourseOut]:
     if status is not None:
         rows = conn.execute(
-            "SELECT * FROM courses WHERE status = ? ORDER BY updated_at DESC, id ASC;",
-            (status,),
+            "SELECT * FROM courses WHERE user_id = ? AND status = ? ORDER BY updated_at DESC, id ASC;",
+            (current_user.id, status),
         ).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM courses ORDER BY updated_at DESC, id ASC;").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM courses WHERE user_id = ? ORDER BY updated_at DESC, id ASC;",
+            (current_user.id,),
+        ).fetchall()
     return [_row_to_course_out(r) for r in rows]
 
 
@@ -120,6 +134,7 @@ def list_courses(
 def create_manual_course(
     body: ManualCourseCreate,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> CourseOut:
     course_id = (body.id.strip() if body.id else "") or f"manual-{uuid.uuid4().hex[:8]}"
     code = body.code.strip() or "LIBRE"
@@ -131,14 +146,14 @@ def create_manual_course(
     conn.execute(
         """
         INSERT INTO courses (
-            id, career_id, course_code, title, engine_type, status, source_type, pack_metadata_json
+            user_id, id, career_id, course_code, title, engine_type, status, source_type, pack_metadata_json
         )
-        VALUES (?, NULL, ?, ?, 'concept_tree', 'pending', 'local', ?);
+        VALUES (?, ?, NULL, ?, ?, 'concept_tree', 'pending', 'local', ?);
         """,
-        (course_id, code, name, meta),
+        (current_user.id, course_id, code, name, meta),
     )
     conn.commit()
-    row = resolve_course_row(conn, course_id)
+    row = resolve_course_row(conn, course_id, user_id=current_user.id)
     assert row is not None
     return _row_to_course_out(row)
 
@@ -147,6 +162,7 @@ def create_manual_course(
 def post_install_pack(
     payload: Annotated[dict[str, Any], Body()],
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, Any]:
     pack_dict: dict[str, Any] | None = None
 
@@ -177,11 +193,11 @@ def post_install_pack(
         pack_dict = payload
 
     try:
-        course_id = install_pack(conn, pack_dict)
+        course_id = install_pack(conn, pack_dict, user_id=current_user.id)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
-    row = resolve_course_row(conn, course_id)
+    row = resolve_course_row(conn, course_id, user_id=current_user.id)
     assert row is not None
     return {
         "course_id": row["id"],
@@ -197,6 +213,7 @@ def post_install_pack(
 @router.post("/courses/ingest-local")
 async def post_ingest_local(
     conn: DbConn,
+    current_user: CurrentUserDep,
     course_code: Annotated[str, Form()],
     title: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()],
@@ -211,9 +228,10 @@ async def post_ingest_local(
     if not files:
         raise HTTPException(status_code=400, detail="Debes adjuntar al menos un archivo.")
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
     prof = conn.execute(
-        "SELECT ai_provider, career_id, explanation_style, question_style FROM user_profile WHERE id = 1;"
+        "SELECT ai_provider, career_id, explanation_style, question_style FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
     ).fetchone()
     ai_provider = prof["ai_provider"] if prof else "auto"
     effective_career_id = career_id if career_id is not None else (prof["career_id"] if prof else None)
@@ -239,6 +257,7 @@ async def post_ingest_local(
             explanation_style=explanation_style,
             question_style=question_style,
             engine_type=engine_type,
+            user_id=current_user.id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -249,29 +268,30 @@ def patch_course(
     course_id: str,
     patch: CoursePatch,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> CourseOut:
-    row = _ensure_course_from_career(conn, course_id)
+    row = _ensure_course_from_career(conn, course_id, user_id=current_user.id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_id = row["id"]
+    real_id = str(row["id"])
     if patch.status == "archived":
-        archive_course(conn, real_id)
+        archive_course(conn, real_id, user_id=current_user.id)
     elif patch.status is not None:
         conn.execute(
-            "UPDATE courses SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-            (patch.status, real_id),
+            "UPDATE courses SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?;",
+            (patch.status, current_user.id, real_id),
         )
         conn.commit()
 
     if patch.title is not None:
         conn.execute(
-            "UPDATE courses SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-            (patch.title.strip(), real_id),
+            "UPDATE courses SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?;",
+            (patch.title.strip(), current_user.id, real_id),
         )
         conn.commit()
 
-    updated = resolve_course_row(conn, real_id)
+    updated = resolve_course_row(conn, real_id, user_id=current_user.id)
     assert updated is not None
     return _row_to_course_out(updated)
 
@@ -280,27 +300,34 @@ def patch_course(
 def delete_course(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, str]:
     import shutil
 
     from app.config import tts_cache_dir
 
-    row = resolve_course_row(conn, course_id)
+    row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
     real_id = str(row["id"])
-    # Limpiar chunks FTS5, intentos y caché TTS asociados al ramo
-    fts_keys = {real_id, course_id}
+    # Limpiar chunks, intentos y cache TTS local asociados al ramo del usuario
+    chunk_keys = [real_id, course_id]
     if row["course_code"]:
-        fts_keys.add(str(row["course_code"]))
-    placeholders = ",".join("?" for _ in fts_keys)
-    conn.execute(f"DELETE FROM local_chunks_fts WHERE course_id IN ({placeholders});", tuple(fts_keys))
-    conn.execute("DELETE FROM evaluation_attempts WHERE course_id = ?;", (real_id,))
-    conn.execute("DELETE FROM courses WHERE id = ?;", (real_id,))
+        chunk_keys.append(str(row["course_code"]))
+    ChunkSearchStore(conn).delete_course_chunks(user_id=current_user.id, course_keys=chunk_keys)
+    conn.execute(
+        "DELETE FROM evaluation_attempts WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_id),
+    )
+    conn.execute(
+        "DELETE FROM courses WHERE user_id = ? AND id = ?;",
+        (current_user.id, real_id),
+    )
     conn.commit()
-    cache_path = tts_cache_dir() / real_id
-    if cache_path.exists():
-        shutil.rmtree(cache_path, ignore_errors=True)
+    if current_user.id == "local":
+        cache_path = tts_cache_dir() / real_id
+        if cache_path.exists():
+            shutil.rmtree(cache_path, ignore_errors=True)
     return {"deleted": real_id}
 
 
@@ -308,9 +335,10 @@ def delete_course(
 def get_export_pack(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, Any]:
     try:
-        return export_pack(conn, course_id)
+        return export_pack(conn, course_id, user_id=current_user.id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -321,8 +349,9 @@ def get_export_pack(
 def get_course_files(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, Any]:
-    return list_course_files(conn, course_id)
+    return list_course_files(conn, course_id, user_id=current_user.id)
 
 
 @router.delete("/courses/{course_id}/files/{filename}")
@@ -330,8 +359,9 @@ def remove_course_file(
     course_id: str,
     filename: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, Any]:
-    res = delete_course_file(conn, course_id, filename)
+    res = delete_course_file(conn, course_id, filename, user_id=current_user.id)
     if res["deleted_chunks"] == 0:
         raise HTTPException(status_code=404, detail=f"File '{filename}' not found in course '{course_id}'")
     return res

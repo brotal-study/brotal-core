@@ -2915,9 +2915,9 @@ def test_cinema_reel_fallback_never_truncates_words_and_legacy_db_row_is_retroco
     try:
         conn.execute(
             """
-            INSERT INTO node_cinema_reels (course_id, node_id, reel_json, provider, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(course_id, node_id) DO UPDATE SET
+            INSERT INTO node_cinema_reels (user_id, course_id, node_id, reel_json, provider, updated_at)
+            VALUES ('local', ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, course_id, node_id) DO UPDATE SET
                 reel_json = excluded.reel_json,
                 provider = excluded.provider,
                 updated_at = excluded.updated_at;

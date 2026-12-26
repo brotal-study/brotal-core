@@ -1,25 +1,33 @@
-"""Router de configuracion de proveedores IA /api/v1/settings/providers (v1.0).
+"""Router de configuracion de proveedores IA /api/v1/settings/providers (v1.0 / cloud guard).
 
 Contrato:
 - GET /api/v1/settings/providers: devuelve solo booleanos + proveedor seleccionado + modelo activo (nunca las keys).
-- PUT /api/v1/settings/providers: guarda keys en ~/.brotal/.env con permisos 0600 y actualiza ai_provider en SQLite.
+- PUT /api/v1/settings/providers:
+  - En APP_MODE=local: guarda keys en ~/.brotal/.env con permisos 0600 y actualiza ai_provider.
+  - En APP_MODE=cloud: responde 403 Forbidden (nunca escribe .env del servidor ni habilita Ollama).
 """
 from __future__ import annotations
 
-import sqlite3
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.config import configured_providers, provider_models, write_dotenv_keys
-from app.db.database import get_conn
+from app.cloud.auth import CurrentUserDep
+from app.config import (
+    configured_providers,
+    is_cloud_mode,
+    provider_models,
+    write_dotenv_keys,
+)
+from app.db.adapter import DbConnection
+from app.db.database import ensure_user_profile, get_conn
 from app.schemas.profile import AiProvider, ProvidersStatus
 from app.services.ai_router import resolve_active_model
 
 router = APIRouter(tags=["settings"])
 
-DbConn = Annotated[sqlite3.Connection, Depends(get_conn)]
+DbConn = Annotated[DbConnection, Depends(get_conn)]
 
 
 class ProvidersModels(BaseModel):
@@ -49,30 +57,58 @@ class ProvidersSettingsUpdate(BaseModel):
     ollama_model: str | None = Field(default=None, max_length=128)
 
 
-def _build_settings_response(conn: sqlite3.Connection) -> ProvidersSettingsResponse:
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    row = conn.execute("SELECT ai_provider FROM user_profile WHERE id = 1;").fetchone()
+def _build_settings_response(conn: DbConnection, user_id: str) -> ProvidersSettingsResponse:
+    ensure_user_profile(conn, user_id)
+    row = conn.execute(
+        "SELECT ai_provider FROM user_profile WHERE user_id = ?;",
+        (user_id,),
+    ).fetchone()
     ai_provider: AiProvider = row["ai_provider"] if row else "auto"
+    cloud = is_cloud_mode()
+    if cloud and ai_provider == "ollama":
+        ai_provider = "auto"
+
+    providers_status = configured_providers()
+    models_map = provider_models()
+    if cloud:
+        providers_status["ollama"] = False
+        models_map["ollama_url"] = ""
+
     active_provider, active_model = resolve_active_model(ai_provider)
+    if cloud and active_provider == "ollama":
+        active_provider, active_model = resolve_active_model("auto")
+        if active_provider == "ollama":
+            active_provider, active_model = "local_fallback", "offline-deterministic"
+
     return ProvidersSettingsResponse(
         ai_provider=ai_provider,
         active_provider=active_provider,
         active_model=active_model,
-        providers=ProvidersStatus(**configured_providers()),
-        models=ProvidersModels(**provider_models()),
+        providers=ProvidersStatus(**providers_status),
+        models=ProvidersModels(**models_map),
     )
 
 
 @router.get("/settings/providers", response_model=ProvidersSettingsResponse)
-def get_providers_settings(conn: DbConn) -> ProvidersSettingsResponse:
-    return _build_settings_response(conn)
+def get_providers_settings(
+    conn: DbConn,
+    current_user: CurrentUserDep,
+) -> ProvidersSettingsResponse:
+    return _build_settings_response(conn, current_user.id)
 
 
 @router.put("/settings/providers", response_model=ProvidersSettingsResponse)
 def put_providers_settings(
     body: ProvidersSettingsUpdate,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> ProvidersSettingsResponse:
+    if is_cloud_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Provider settings and local Ollama cannot be modified in cloud mode.",
+        )
+
     env_updates: dict[str, str | None] = {}
     if "groq_api_key" in body.model_fields_set:
         env_updates["GROQ_API_KEY"] = body.groq_api_key or ""
@@ -91,8 +127,11 @@ def put_providers_settings(
         write_dotenv_keys(env_updates)
 
     if body.ai_provider is not None:
-        conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-        conn.execute("UPDATE user_profile SET ai_provider = ? WHERE id = 1;", (body.ai_provider,))
+        ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
+        conn.execute(
+            "UPDATE user_profile SET ai_provider = ? WHERE user_id = ?;",
+            (body.ai_provider, current_user.id),
+        )
         conn.commit()
 
-    return _build_settings_response(conn)
+    return _build_settings_response(conn, current_user.id)
