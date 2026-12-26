@@ -28,7 +28,7 @@ const GROQ_KEYS_URL = 'https://console.groq.com/keys'
 
 export default function OnboardingPage() {
   const navigate = useNavigate()
-  const { profile, saveProfile } = useAppStore()
+  const { profile, saveProfile, systemVersion } = useAppStore()
   const [step, setStep] = useState<1 | 2>(1)
   const [name, setName] = useState(profile?.name ?? '')
   const [careers, setCareers] = useState<CareerSummary[]>([])
@@ -132,8 +132,8 @@ export default function OnboardingPage() {
           <span className="mr-1.5 inline-block rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
             Alpha
           </span>
-          v1.2 · Modo activo: Malla Ing. Informática + tus propios apuntes; pronto podrás crear tus propias carreras y
-          cursos.
+          {systemVersion?.current_version ? `v${systemVersion.current_version} · ` : ''}Modo activo: Malla Ing.
+          Informática + tus propios apuntes; pronto podrás crear tus propias carreras y cursos.
         </p>
       </div>
 
