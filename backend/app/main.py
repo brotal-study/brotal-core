@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import REPO_ROOT, get_app_version
+from app.config import CORS_ORIGINS, REPO_ROOT, get_app_version
 from app.db.database import init_db
 from app.routers import chat, courses, profile, registry, settings, study, system
 
@@ -24,12 +24,7 @@ app = FastAPI(title="Brotal API", version=get_app_version(), lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -41,6 +36,7 @@ def health() -> dict[str, str]:
 
 
 app.include_router(system.router, prefix="/api")
+app.include_router(system.capabilities_router, prefix="/api/v1")
 app.include_router(profile.router, prefix="/api/v1")
 app.include_router(settings.router, prefix="/api/v1")
 app.include_router(registry.router, prefix="/api/v1")

@@ -10,10 +10,20 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 DEFAULT_BROTAL_HOME = Path.home() / ".brotal"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_REPO = "brotal-study/brotal-core"
+
+DEFAULT_APP_MODE: Literal["local", "cloud"] = "local"
+VALID_APP_MODES: tuple[str, ...] = ("local", "cloud")
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+)
 
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b"
@@ -162,3 +172,45 @@ def provider_models() -> dict[str, str]:
         "ollama": get_secret("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
         "ollama_url": get_secret("OLLAMA_URL", DEFAULT_OLLAMA_URL),
     }
+
+
+def get_app_mode() -> Literal["local", "cloud"]:
+    """Devuelve el modo de ejecucion activo ('local' por defecto o 'cloud')."""
+    raw = get_secret("APP_MODE", DEFAULT_APP_MODE).strip().lower()
+    if not raw or raw == "local":
+        return "local"
+    if raw == "cloud":
+        return "cloud"
+    raise ValueError(f"APP_MODE invalido: {raw!r}. Valores permitidos: 'local', 'cloud'.")
+
+
+def is_cloud_mode() -> bool:
+    """Retorna True solo cuando APP_MODE=cloud."""
+    return get_app_mode() == "cloud"
+
+
+def get_cors_origins() -> list[str]:
+    """Obtiene los origenes CORS permitidos desde CORS_ORIGINS (CSV) o usa los defaults locales."""
+    raw = get_secret("CORS_ORIGINS", "")
+    if not raw:
+        return list(DEFAULT_CORS_ORIGINS)
+    origins: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if cleaned != "*":
+            cleaned = cleaned.rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+def get_database_url() -> str:
+    """Devuelve DATABASE_URL si esta configurada (vacia en modo local SQLite)."""
+    return get_secret("DATABASE_URL", "")
+
+
+APP_MODE: Literal["local", "cloud"] = get_app_mode()
+CORS_ORIGINS: list[str] = get_cors_origins()
+DATABASE_URL: str = get_database_url()
