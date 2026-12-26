@@ -1,11 +1,12 @@
-"""Router de registry comunitario y mallas /api/v1/registry y /api/v1/careers (Issue #3)."""
+"""Router de registry comunitario y mallas /api/v1/registry y /api/v1/careers (Issue #3 / multiusuario)."""
 from __future__ import annotations
 
-import sqlite3
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from app.cloud.auth import CurrentUserDep
+from app.db.adapter import DbConnection
 from app.db.database import get_conn
 from app.schemas.career import (
     BulkStatusRequest,
@@ -25,7 +26,7 @@ from app.services.pack_manager import (
 
 router = APIRouter(tags=["registry"])
 
-DbConn = Annotated[sqlite3.Connection, Depends(get_conn)]
+DbConn = Annotated[DbConnection, Depends(get_conn)]
 
 
 def _build_registry_payload() -> dict[str, Any]:
@@ -59,14 +60,19 @@ def get_registry() -> dict[str, Any]:
 def get_career_detail(
     career_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> CareerDetailResponse:
-    manifest = ensure_career_installed(conn, career_id)
+    manifest = ensure_career_installed(conn, career_id, user_id=current_user.id)
     if manifest is None:
         raise HTTPException(status_code=404, detail=f"Career '{career_id}' not found")
 
     rows = conn.execute(
-        "SELECT id, course_code, status, source_type, pack_version FROM courses WHERE career_id = ? OR course_code IS NOT NULL;",
-        (career_id,),
+        """
+        SELECT id, course_code, status, source_type, pack_version
+        FROM courses
+        WHERE user_id = ? AND (career_id = ? OR course_code IS NOT NULL);
+        """,
+        (current_user.id, career_id),
     ).fetchall()
 
     status_by_code: dict[str, CourseStatus] = {}
@@ -96,12 +102,14 @@ def get_career_detail(
                 END
             ) AS started
         FROM courses c
-        INNER JOIN course_nodes cn ON cn.course_id = c.id
-        LEFT JOIN node_progress np ON np.course_id = c.id AND np.node_id = cn.id
-        WHERE c.career_id = ? OR c.course_code IS NOT NULL
-        GROUP BY c.id;
+        INNER JOIN course_nodes cn
+          ON cn.user_id = c.user_id AND cn.course_id = c.id
+        LEFT JOIN node_progress np
+          ON np.user_id = c.user_id AND np.course_id = c.id AND np.node_id = cn.id
+        WHERE c.user_id = ? AND (c.career_id = ? OR c.course_code IS NOT NULL)
+        GROUP BY c.user_id, c.id, c.course_code;
         """,
-        (career_id,),
+        (current_user.id, career_id),
     ).fetchall()
 
     course_progress: dict[str, CourseProgressSummary] = {}
@@ -163,9 +171,16 @@ def post_career_bulk_status(
     career_id: str,
     body: BulkStatusRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> BulkStatusResponse:
     try:
-        changed = bulk_status(conn, career_id, body.up_to_semester, body.status)
+        changed = bulk_status(
+            conn,
+            career_id,
+            body.up_to_semester,
+            body.status,
+            user_id=current_user.id,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

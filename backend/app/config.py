@@ -211,6 +211,27 @@ def get_database_url() -> str:
     return get_secret("DATABASE_URL", "")
 
 
+def get_supabase_jwt_secret() -> str:
+    """Devuelve SUPABASE_JWT_SECRET para validacion simetrica HS256 de JWT en modo cloud."""
+    return get_secret("SUPABASE_JWT_SECRET", "")
+
+
+def get_supabase_jwks_url() -> str:
+    """Devuelve la URL JWKS de Supabase Auth (explicitamente o derivada de SUPABASE_URL)."""
+    explicit = get_secret("SUPABASE_JWKS_URL", "")
+    if explicit:
+        return explicit
+    supabase_url = get_secret("SUPABASE_URL", "").rstrip("/")
+    if supabase_url:
+        return f"{supabase_url}/auth/v1/.well-known/jwks.json"
+    return ""
+
+
+def get_supabase_jwt_audience() -> str:
+    """Devuelve la audiencia esperada del JWT (opcional; vacio permite default Supabase)."""
+    return get_secret("SUPABASE_JWT_AUD", "")
+
+
 APP_MODE: Literal["local", "cloud"] = get_app_mode()
 CORS_ORIGINS: list[str] = get_cors_origins()
 DATABASE_URL: str = get_database_url()

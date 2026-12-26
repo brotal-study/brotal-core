@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -13,7 +12,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.db.database import _connect, get_conn
+from app.cloud.auth import CurrentUserDep
+from app.db.adapter import DbConnection, DbRowLike
+from app.db.database import _connect, ensure_user_profile, get_conn
 from app.schemas.pack import EvalPrompt, PackNode
 from app.schemas.study import (
     CourseTreeResponse,
@@ -77,7 +78,7 @@ from app.services.tts import (
 
 router = APIRouter(tags=["study"])
 
-DbConn = Annotated[sqlite3.Connection, Depends(get_conn)]
+DbConn = Annotated[DbConnection, Depends(get_conn)]
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -109,7 +110,7 @@ def _read_eval_prompts(raw_json: str | None) -> list[dict[str, Any]]:
     return dedupe_eval_prompts_by_id_readonly(parsed)
 
 
-def _extract_world_metaphor(course_row: sqlite3.Row) -> str | None:
+def _extract_world_metaphor(course_row: DbRowLike) -> str | None:
     if course_row["pack_metadata_json"]:
         try:
             meta = json.loads(course_row["pack_metadata_json"])
@@ -124,22 +125,27 @@ def _extract_world_metaphor(course_row: sqlite3.Row) -> str | None:
 def get_course_tree(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> CourseTreeResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_id = course_row["id"]
+    real_id = str(course_row["id"])
     node_rows = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
-        (real_id,),
+        """
+        SELECT * FROM course_nodes
+        WHERE user_id = ? AND course_id = ?
+        ORDER BY position ASC, id ASC;
+        """,
+        (current_user.id, real_id),
     ).fetchall()
     if not node_rows:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' has no skill tree installed")
 
     prog_rows = conn.execute(
-        "SELECT * FROM node_progress WHERE course_id = ?;",
-        (real_id,),
+        "SELECT * FROM node_progress WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_id),
     ).fetchall()
     prog_by_id = {r["node_id"]: r for r in prog_rows}
 
@@ -199,9 +205,11 @@ def get_course_tree(
 
 
 def _build_evaluation_story_context(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     course_id: str,
-    node_row: sqlite3.Row,
+    node_row: DbRowLike,
+    *,
+    user_id: str = "local",
 ) -> str:
     """Devuelve el story_script permitido para evaluar/regenerar; en practice adjunta los parent_ids."""
     base_story = str(node_row["story_script"] or "").strip()
@@ -219,8 +227,8 @@ def _build_evaluation_story_context(
 
     placeholders = ",".join("?" for _ in parent_ids)
     parent_rows = conn.execute(
-        f"SELECT id, title, story_script FROM course_nodes WHERE course_id = ? AND id IN ({placeholders});",
-        (course_id, *parent_ids),
+        f"SELECT id, title, story_script FROM course_nodes WHERE user_id = ? AND course_id = ? AND id IN ({placeholders});",
+        (user_id, course_id, *parent_ids),
     ).fetchall()
     by_id = {str(r["id"]): r for r in parent_rows}
 
@@ -250,15 +258,16 @@ def post_evaluate_node(
     node_id: str,
     req: EvaluateRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> EvaluateResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_row = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (real_course_id, node_id),
+        "SELECT * FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
@@ -266,12 +275,18 @@ def post_evaluate_node(
     eval_prompts: list[dict[str, Any]] = _read_eval_prompts(node_row["eval_prompts_json"])
     ordered_answers, answers_by_prompt = normalize_answers(req.answers, eval_prompts)
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    prof_row = conn.execute("SELECT cooldown_mode, ai_provider FROM user_profile WHERE id = 1;").fetchone()
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
+    prof_row = conn.execute(
+        "SELECT cooldown_mode, ai_provider FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
+    ).fetchone()
     cooldown_mode = req.cooldown_mode or (prof_row["cooldown_mode"] if prof_row else "semester")
     ai_provider = prof_row["ai_provider"] if prof_row else "auto"
     if req.cooldown_mode and prof_row and prof_row["cooldown_mode"] != req.cooldown_mode:
-        conn.execute("UPDATE user_profile SET cooldown_mode = ? WHERE id = 1;", (req.cooldown_mode,))
+        conn.execute(
+            "UPDATE user_profile SET cooldown_mode = ? WHERE user_id = ?;",
+            (req.cooldown_mode, current_user.id),
+        )
 
     imprecisions: list[str] = []
     re_explanation: str | None = None
@@ -279,7 +294,9 @@ def post_evaluate_node(
     prompt_reviews_raw: list[dict[str, Any]] = []
     routing_suggestion: str | None = None
 
-    eval_story_context = _build_evaluation_story_context(conn, real_course_id, node_row)
+    eval_story_context = _build_evaluation_story_context(
+        conn, real_course_id, node_row, user_id=current_user.id
+    )
 
     # Si no se inyectaron covered_points ni score explicito, intentamos evaluar con ai_router
     if req.covered_points is None and req.score is None:
@@ -386,16 +403,17 @@ def post_evaluate_node(
 
     conn.execute(
         """
-        INSERT OR IGNORE INTO node_progress (
-            course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
+        INSERT INTO node_progress (
+            user_id, course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
         )
-        VALUES (?, ?, 0, NULL, 0, 0, 0);
+        VALUES (?, ?, ?, 0, NULL, 0, 0, 0)
+        ON CONFLICT(user_id, course_id, node_id) DO NOTHING;
         """,
-        (real_course_id, node_id),
+        (current_user.id, real_course_id, node_id),
     )
     prog_row = conn.execute(
-        "SELECT * FROM node_progress WHERE course_id = ? AND node_id = ?;",
-        (real_course_id, node_id),
+        "SELECT * FROM node_progress WHERE user_id = ? AND course_id = ? AND node_id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     assert prog_row is not None
 
@@ -428,7 +446,7 @@ def post_evaluate_node(
             last_score = ?,
             last_practiced_at = ?,
             consecutive_fails = ?
-        WHERE course_id = ? AND node_id = ?;
+        WHERE user_id = ? AND course_id = ? AND node_id = ?;
         """,
         (
             result.mastery_level,
@@ -438,6 +456,7 @@ def post_evaluate_node(
             result.score,
             now_iso,
             result.consecutive_fails,
+            current_user.id,
             real_course_id,
             node_id,
         ),
@@ -446,11 +465,12 @@ def post_evaluate_node(
     conn.execute(
         """
         INSERT INTO evaluation_attempts (
-            course_id, node_id, answers_json, score, passed, counted_mastery, feedback_json, created_at
+            user_id, course_id, node_id, answers_json, score, passed, counted_mastery, feedback_json, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """,
         (
+            current_user.id,
             real_course_id,
             node_id,
             json.dumps(ordered_answers, ensure_ascii=False),
@@ -471,7 +491,10 @@ def post_evaluate_node(
     )
     if leveled_up or result.demoted:
         try:
-            q_style_row = conn.execute("SELECT question_style FROM user_profile WHERE id = 1;").fetchone()
+            q_style_row = conn.execute(
+                "SELECT question_style FROM user_profile WHERE user_id = ?;",
+                (current_user.id,),
+            ).fetchone()
             question_style = (
                 str(q_style_row["question_style"])
                 if (q_style_row and "question_style" in set(q_style_row.keys()) and q_style_row["question_style"])
@@ -493,9 +516,10 @@ def post_evaluate_node(
             validated_upgraded = [EvalPrompt.model_validate(p) for p in upgraded_raw]
             if validated_upgraded:
                 conn.execute(
-                    "UPDATE course_nodes SET eval_prompts_json = ? WHERE course_id = ? AND id = ?;",
+                    "UPDATE course_nodes SET eval_prompts_json = ? WHERE user_id = ? AND course_id = ? AND id = ?;",
                     (
                         json.dumps([p.model_dump() for p in validated_upgraded], ensure_ascii=False),
+                        current_user.id,
                         real_course_id,
                         node_id,
                     ),
@@ -542,22 +566,24 @@ def post_regenerate_story(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> RegenerateStoryResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_row = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (real_course_id, node_id),
+        "SELECT * FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
     prof_row = conn.execute(
-        "SELECT ai_provider, explanation_style FROM user_profile WHERE id = 1;"
+        "SELECT ai_provider, explanation_style FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
     ).fetchone()
     ai_provider = prof_row["ai_provider"] if prof_row else "auto"
     explanation_style = (
@@ -583,10 +609,11 @@ def post_regenerate_story(
         branch=node_row["branch"] or "theory",
     )
 
-    clear_node_tts_cache(real_course_id, old_story)
+    if current_user.id == "local":
+        clear_node_tts_cache(real_course_id, old_story)
     conn.execute(
-        "UPDATE course_nodes SET story_script = ? WHERE course_id = ? AND id = ?;",
-        (new_story, real_course_id, node_id),
+        "UPDATE course_nodes SET story_script = ? WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (new_story, current_user.id, real_course_id, node_id),
     )
     conn.commit()
 
@@ -603,22 +630,24 @@ def post_regenerate_questions(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> RegenerateQuestionsResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_row = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (real_course_id, node_id),
+        "SELECT * FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
     prof_row = conn.execute(
-        "SELECT ai_provider, question_style FROM user_profile WHERE id = 1;"
+        "SELECT ai_provider, question_style FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
     ).fetchone()
     ai_provider = prof_row["ai_provider"] if prof_row else "auto"
     question_style = (
@@ -630,8 +659,8 @@ def post_regenerate_questions(
     eval_prompts: list[dict[str, Any]] = _read_eval_prompts(node_row["eval_prompts_json"])
     world_metaphor = _extract_world_metaphor(course_row)
     prog_row = conn.execute(
-        "SELECT mastery_level FROM node_progress WHERE course_id = ? AND node_id = ?;",
-        (real_course_id, node_id),
+        "SELECT mastery_level FROM node_progress WHERE user_id = ? AND course_id = ? AND node_id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     current_mastery = int(prog_row["mastery_level"]) if prog_row is not None else 0
 
@@ -640,7 +669,9 @@ def post_regenerate_questions(
         world_metaphor=world_metaphor,
         node_title=node_row["title"],
         node_summary=node_row["summary"] or "",
-        story_script=_build_evaluation_story_context(conn, real_course_id, node_row),
+        story_script=_build_evaluation_story_context(
+            conn, real_course_id, node_row, user_id=current_user.id
+        ),
         eval_prompts=eval_prompts,
         preferred_provider=ai_provider,
         question_style=question_style,
@@ -651,9 +682,10 @@ def post_regenerate_questions(
     validated_prompts = [EvalPrompt.model_validate(p) for p in new_prompts_raw]
 
     conn.execute(
-        "UPDATE course_nodes SET eval_prompts_json = ? WHERE course_id = ? AND id = ?;",
+        "UPDATE course_nodes SET eval_prompts_json = ? WHERE user_id = ? AND course_id = ? AND id = ?;",
         (
             json.dumps([p.model_dump() for p in validated_prompts], ensure_ascii=False),
+            current_user.id,
             real_course_id,
             node_id,
         ),
@@ -672,21 +704,25 @@ def post_regenerate_questions(
 
 
 def _load_course_and_node(
-    conn: sqlite3.Connection, course_id: str, node_id: str
-) -> tuple[sqlite3.Row, sqlite3.Row]:
-    course_row = resolve_course_row(conn, course_id)
+    conn: DbConnection,
+    course_id: str,
+    node_id: str,
+    *,
+    user_id: str = "local",
+) -> tuple[DbRowLike, DbRowLike]:
+    course_row = resolve_course_row(conn, course_id, user_id=user_id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
     node_row = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (course_row["id"], node_id),
+        "SELECT * FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (user_id, course_row["id"], node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
     return course_row, node_row
 
 
-def _storyboard_from_row(row: sqlite3.Row) -> NodeStoryboardResponse | None:
+def _storyboard_from_row(row: DbRowLike) -> NodeStoryboardResponse | None:
     """Reconstruye la respuesta desde node_storyboards; None si la fila esta corrupta."""
     try:
         payload = json.loads(row["storyboard_json"] or "{}")
@@ -707,24 +743,32 @@ def _storyboard_from_row(row: sqlite3.Row) -> NodeStoryboardResponse | None:
 
 
 def _read_cached_storyboard(
-    conn: sqlite3.Connection, course_id: str, node_id: str
+    conn: DbConnection,
+    course_id: str,
+    node_id: str,
+    *,
+    user_id: str = "local",
 ) -> NodeStoryboardResponse | None:
     row = conn.execute(
-        "SELECT * FROM node_storyboards WHERE course_id = ? AND node_id = ?;",
-        (course_id, node_id),
+        "SELECT * FROM node_storyboards WHERE user_id = ? AND course_id = ? AND node_id = ?;",
+        (user_id, course_id, node_id),
     ).fetchone()
     return _storyboard_from_row(row) if row is not None else None
 
 
-def _profile_ai_provider(conn: sqlite3.Connection) -> str:
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    prof_row = conn.execute("SELECT ai_provider FROM user_profile WHERE id = 1;").fetchone()
+def _profile_ai_provider(conn: DbConnection, *, user_id: str = "local") -> str:
+    ensure_user_profile(conn, user_id)
+    prof_row = conn.execute(
+        "SELECT ai_provider FROM user_profile WHERE user_id = ?;",
+        (user_id,),
+    ).fetchone()
     return prof_row["ai_provider"] if prof_row else "auto"
 
 
 def _build_and_persist_storyboard(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     *,
+    user_id: str = "local",
     course_id: str,
     node_id: str,
     data: dict[str, Any],
@@ -743,15 +787,16 @@ def _build_and_persist_storyboard(
     stored = response.model_dump(exclude={"course_id", "node_id", "provider", "updated_at"})
     conn.execute(
         """
-        INSERT INTO node_storyboards (course_id, node_id, variant, storyboard_json, provider, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(course_id, node_id) DO UPDATE SET
+        INSERT INTO node_storyboards (user_id, course_id, node_id, variant, storyboard_json, provider, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, course_id, node_id) DO UPDATE SET
             variant = excluded.variant,
             storyboard_json = excluded.storyboard_json,
             provider = excluded.provider,
             updated_at = excluded.updated_at;
         """,
         (
+            user_id,
             course_id,
             node_id,
             response.variant,
@@ -769,9 +814,10 @@ def get_node_storyboard(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> NodeStoryboardResponse:
-    course_row, _node_row = _load_course_and_node(conn, course_id, node_id)
-    cached = _read_cached_storyboard(conn, course_row["id"], node_id)
+    course_row, _node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
+    cached = _read_cached_storyboard(conn, str(course_row["id"]), node_id, user_id=current_user.id)
     if cached is None:
         raise HTTPException(status_code=404, detail="Storyboard not generated yet")
     return cached
@@ -782,12 +828,13 @@ def post_node_storyboard(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     force: bool = False,
 ) -> NodeStoryboardResponse:
-    course_row, node_row = _load_course_and_node(conn, course_id, node_id)
-    real_course_id = course_row["id"]
+    course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
+    real_course_id = str(course_row["id"])
     if not force:
-        cached = _read_cached_storyboard(conn, real_course_id, node_id)
+        cached = _read_cached_storyboard(conn, real_course_id, node_id, user_id=current_user.id)
         if cached is not None:
             return cached
 
@@ -797,10 +844,15 @@ def post_node_storyboard(
         node_summary=node_row["summary"] or "",
         story_script=node_row["story_script"] or "",
         engine_type=course_row["engine_type"] or "code_lab",
-        preferred_provider=_profile_ai_provider(conn),
+        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
     )
     return _build_and_persist_storyboard(
-        conn, course_id=real_course_id, node_id=node_id, data=data, provider=provider
+        conn,
+        user_id=current_user.id,
+        course_id=real_course_id,
+        node_id=node_id,
+        data=data,
+        provider=provider,
     )
 
 
@@ -813,10 +865,12 @@ def stream_node_storyboard(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     force: bool = False,
 ) -> StreamingResponse:
     # Validacion y lectura sincronas: 404 limpio antes de abrir el stream.
-    course_row, node_row = _load_course_and_node(conn, course_id, node_id)
+    user_id = current_user.id
+    course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
     gen_kwargs: dict[str, Any] = {
         "course_title": course_row["title"],
@@ -824,10 +878,10 @@ def stream_node_storyboard(
         "node_summary": node_row["summary"] or "",
         "story_script": node_row["story_script"] or "",
         "engine_type": course_row["engine_type"] or "code_lab",
-        "preferred_provider": _profile_ai_provider(conn),
+        "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
-    cached = None if force else _read_cached_storyboard(conn, real_course_id, node_id)
-    # Libera cualquier transaccion implicita (INSERT OR IGNORE en user_profile) antes de que
+    cached = None if force else _read_cached_storyboard(conn, real_course_id, node_id, user_id=user_id)
+    # Libera cualquier transaccion implicita (ensure_user_profile) antes de que
     # el generador escriba con su propia conexion; si no, SQLite responde "database is locked".
     conn.commit()
     def event_generator() -> Iterator[str]:
@@ -846,6 +900,7 @@ def stream_node_storyboard(
             try:
                 response = _build_and_persist_storyboard(
                     write_conn,
+                    user_id=user_id,
                     course_id=real_course_id,
                     node_id=node_id,
                     data=data,
@@ -892,7 +947,7 @@ def _attach_cinema_audio_urls(
     return updated
 
 
-def _cinema_reel_from_row(row: sqlite3.Row) -> NodeCinemaReelResponse | None:
+def _cinema_reel_from_row(row: DbRowLike) -> NodeCinemaReelResponse | None:
     """Reconstruye NodeCinemaReelResponse desde node_cinema_reels recalculando audio_url en disco."""
     try:
         payload = json.loads(row["reel_json"] or "{}")
@@ -919,18 +974,23 @@ def _cinema_reel_from_row(row: sqlite3.Row) -> NodeCinemaReelResponse | None:
 
 
 def _read_cached_cinema_reel(
-    conn: sqlite3.Connection, course_id: str, node_id: str
+    conn: DbConnection,
+    course_id: str,
+    node_id: str,
+    *,
+    user_id: str = "local",
 ) -> NodeCinemaReelResponse | None:
     row = conn.execute(
-        "SELECT * FROM node_cinema_reels WHERE course_id = ? AND node_id = ?;",
-        (course_id, node_id),
+        "SELECT * FROM node_cinema_reels WHERE user_id = ? AND course_id = ? AND node_id = ?;",
+        (user_id, course_id, node_id),
     ).fetchone()
     return _cinema_reel_from_row(row) if row is not None else None
 
 
 def _build_and_persist_cinema_reel(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     *,
+    user_id: str = "local",
     course_id: str,
     node_id: str,
     data: dict[str, Any],
@@ -957,14 +1017,15 @@ def _build_and_persist_cinema_reel(
     }
     conn.execute(
         """
-        INSERT INTO node_cinema_reels (course_id, node_id, reel_json, provider, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(course_id, node_id) DO UPDATE SET
+        INSERT INTO node_cinema_reels (user_id, course_id, node_id, reel_json, provider, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, course_id, node_id) DO UPDATE SET
             reel_json = excluded.reel_json,
             provider = excluded.provider,
             updated_at = excluded.updated_at;
         """,
         (
+            user_id,
             course_id,
             node_id,
             json.dumps(stored_payload, ensure_ascii=False),
@@ -981,9 +1042,10 @@ def get_node_cinema_reel(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> NodeCinemaReelResponse:
-    course_row, _node_row = _load_course_and_node(conn, course_id, node_id)
-    cached = _read_cached_cinema_reel(conn, str(course_row["id"]), node_id)
+    course_row, _node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
+    cached = _read_cached_cinema_reel(conn, str(course_row["id"]), node_id, user_id=current_user.id)
     if cached is None:
         raise HTTPException(status_code=404, detail="Cinema reel not generated yet")
     return cached
@@ -994,12 +1056,13 @@ async def post_node_cinema_reel(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     force: bool = False,
 ) -> NodeCinemaReelResponse:
-    course_row, node_row = _load_course_and_node(conn, course_id, node_id)
+    course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     real_course_id = str(course_row["id"])
     if not force:
-        cached = _read_cached_cinema_reel(conn, real_course_id, node_id)
+        cached = _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=current_user.id)
         if cached is not None:
             if all(act.audio_url is not None for act in cached.acts):
                 return cached
@@ -1021,7 +1084,7 @@ async def post_node_cinema_reel(
             ]
             return cached.model_copy(update={"acts": updated_acts})
 
-    preferred_provider = _profile_ai_provider(conn)
+    preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
     data, provider = await asyncio.to_thread(
         generate_cinema_reel_with_ai,
         course_title=course_row["title"],
@@ -1038,6 +1101,7 @@ async def post_node_cinema_reel(
     )
     return _build_and_persist_cinema_reel(
         conn,
+        user_id=current_user.id,
         course_id=real_course_id,
         node_id=node_id,
         data=data,
@@ -1051,10 +1115,12 @@ async def stream_node_cinema_reel(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     force: bool = False,
 ) -> StreamingResponse:
     # Validacion y lectura sincronas: 404 limpio antes de abrir el stream.
-    course_row, node_row = _load_course_and_node(conn, course_id, node_id)
+    user_id = current_user.id
+    course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
     gen_kwargs: dict[str, Any] = {
         "course_title": course_row["title"],
@@ -1062,9 +1128,9 @@ async def stream_node_cinema_reel(
         "node_title": node_row["title"],
         "node_summary": node_row["summary"] or "",
         "story_script": node_row["story_script"] or "",
-        "preferred_provider": _profile_ai_provider(conn),
+        "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
-    cached = None if force else _read_cached_cinema_reel(conn, real_course_id, node_id)
+    cached = None if force else _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=user_id)
     # Libera cualquier transaccion implicita antes de abrir la conexion dedicada del stream.
     conn.commit()
 
@@ -1138,6 +1204,7 @@ async def stream_node_cinema_reel(
             try:
                 response = _build_and_persist_cinema_reel(
                     write_conn,
+                    user_id=user_id,
                     course_id=real_course_id,
                     node_id=node_id,
                     data=data,
@@ -1177,13 +1244,14 @@ def get_node_cinema_reel_audio(
     node_id: str,
     act_index: int,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> FileResponse:
-    course_row, _node_row = _load_course_and_node(conn, course_id, node_id)
+    course_row, _node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     real_course_id = str(course_row["id"])
     if act_index < 0 or act_index > 4:
         raise HTTPException(status_code=404, detail="Cinema act index out of range")
 
-    cached = _read_cached_cinema_reel(conn, real_course_id, node_id)
+    cached = _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=current_user.id)
     if cached is None or act_index >= len(cached.acts):
         raise HTTPException(status_code=404, detail="Cinema reel not found")
 
@@ -1205,16 +1273,17 @@ async def post_node_tts(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     voice: str | None = None,
 ) -> FileResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_row = conn.execute(
-        "SELECT story_script FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (real_course_id, node_id),
+        "SELECT story_script FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
@@ -1246,6 +1315,7 @@ _MAX_STT_BYTES = 10 * 1024 * 1024
 
 @router.post("/study/stt")
 async def post_study_stt(
+    _current_user: CurrentUserDep,
     file: Annotated[UploadFile, File(...)],
     language: Annotated[str, Form()] = "en",
     prompt_hint: Annotated[str, Form()] = "",
@@ -1289,6 +1359,7 @@ async def post_phrase_tts(
     course_id: str,
     req: PhraseTtsRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> FileResponse:
     cleaned_text = req.text.strip()
     if not cleaned_text:
@@ -1296,7 +1367,7 @@ async def post_phrase_tts(
     if len(req.text) > 1200:
         raise HTTPException(status_code=422, detail="Text exceeds 1200 character limit")
 
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     real_course_id = str(course_row["id"]) if course_row is not None else course_id
 
     try:
@@ -1324,16 +1395,17 @@ def get_node_tts_timings_endpoint(
     course_id: str,
     node_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
     voice: str | None = None,
 ) -> dict[str, Any]:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_row = conn.execute(
-        "SELECT story_script FROM course_nodes WHERE course_id = ? AND id = ?;",
-        (real_course_id, node_id),
+        "SELECT story_script FROM course_nodes WHERE user_id = ? AND course_id = ? AND id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     if node_row is None:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found in course '{course_id}'")
@@ -1357,12 +1429,13 @@ def get_node_tts_timings_endpoint(
 def reset_course_progress(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, Any]:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     conn.execute(
         """
         UPDATE node_progress
@@ -1373,11 +1446,14 @@ def reset_course_progress(
             last_score = NULL,
             last_practiced_at = NULL,
             consecutive_fails = 0
-        WHERE course_id = ?;
+        WHERE user_id = ? AND course_id = ?;
         """,
-        (real_course_id,),
+        (current_user.id, real_course_id),
     )
-    conn.execute("DELETE FROM evaluation_attempts WHERE course_id = ?;", (real_course_id,))
+    conn.execute(
+        "DELETE FROM evaluation_attempts WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_course_id),
+    )
     conn.commit()
     return {"course_id": real_course_id, "reset": True}
 
@@ -1386,15 +1462,16 @@ def reset_course_progress(
 def get_exam_route(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> ExamRouteResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     row = conn.execute(
-        "SELECT * FROM exam_routes WHERE course_id = ?;",
-        (real_course_id,),
+        "SELECT * FROM exam_routes WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_course_id),
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail=f"No exam route saved for '{course_id}'")
@@ -1446,22 +1523,27 @@ def post_exam_route(
     course_id: str,
     req: ExamRouteRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> ExamRouteResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_course_id = course_row["id"]
+    real_course_id = str(course_row["id"])
     node_rows = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
-        (real_course_id,),
+        """
+        SELECT * FROM course_nodes
+        WHERE user_id = ? AND course_id = ?
+        ORDER BY position ASC, id ASC;
+        """,
+        (current_user.id, real_course_id),
     ).fetchall()
     if not node_rows:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' has no skill tree installed")
 
     prog_rows = conn.execute(
-        "SELECT * FROM node_progress WHERE course_id = ?;",
-        (real_course_id,),
+        "SELECT * FROM node_progress WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_course_id),
     ).fetchall()
     prog_by_id = {r["node_id"]: r for r in prog_rows}
 
@@ -1485,8 +1567,11 @@ def post_exam_route(
             }
         )
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    prof_row = conn.execute("SELECT ai_provider FROM user_profile WHERE id = 1;").fetchone()
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
+    prof_row = conn.execute(
+        "SELECT ai_provider FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
+    ).fetchone()
     ai_provider = prof_row["ai_provider"] if prof_row else "auto"
 
     route_data, exam_dt, days_left, provider = generate_exam_route_with_ai(
@@ -1506,10 +1591,10 @@ def post_exam_route(
     conn.execute(
         """
         INSERT INTO exam_routes (
-            course_id, exam_date, hours_per_day, goal, exam_topics, route_json, provider, updated_at
+            user_id, course_id, exam_date, hours_per_day, goal, exam_topics, route_json, provider, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(course_id) DO UPDATE SET
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, course_id) DO UPDATE SET
             exam_date = excluded.exam_date,
             hours_per_day = excluded.hours_per_day,
             goal = excluded.goal,
@@ -1519,6 +1604,7 @@ def post_exam_route(
             updated_at = excluded.updated_at;
         """,
         (
+            current_user.id,
             real_course_id,
             exam_date_iso,
             req.hours_per_day,
@@ -1553,21 +1639,26 @@ def post_exam_route_day_check(
     course_id: str,
     req: DayCheckRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> DayCheckResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
     real_course_id = str(course_row["id"])
     node_rows = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
-        (real_course_id,),
+        """
+        SELECT * FROM course_nodes
+        WHERE user_id = ? AND course_id = ?
+        ORDER BY position ASC, id ASC;
+        """,
+        (current_user.id, real_course_id),
     ).fetchall()
     if not node_rows:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' has no skill tree installed")
 
     rows_by_id = {str(r["id"]): r for r in node_rows}
-    selected_rows: list[sqlite3.Row] = []
+    selected_rows: list[DbRowLike] = []
     if req.node_ids:
         seen: set[str] = set()
         for nid in req.node_ids:
@@ -1593,7 +1684,7 @@ def post_exam_route_day_check(
         engine_type=course_row["engine_type"] or "concept_tree",
         day_label=req.day_label,
         nodes=nodes_payload,
-        preferred_provider=_profile_ai_provider(conn),
+        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
     )
 
     return DayCheckResponse(
@@ -1608,15 +1699,16 @@ def post_exam_route_day_check_evaluate(
     course_id: str,
     req: DayCheckEvalRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> DayCheckEvalResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
     real_course_id = str(course_row["id"])
     node_rows = conn.execute(
-        "SELECT id, title, summary, story_script FROM course_nodes WHERE course_id = ?;",
-        (real_course_id,),
+        "SELECT id, title, summary, story_script FROM course_nodes WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_course_id),
     ).fetchall()
     nodes_by_id = {
         str(r["id"]): {
@@ -1638,7 +1730,7 @@ def post_exam_route_day_check_evaluate(
         questions=questions_dicts,
         answers_by_prompt=answers_by_prompt,
         nodes_by_id=nodes_by_id,
-        preferred_provider=_profile_ai_provider(conn),
+        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
     )
 
     return DayCheckEvalResponse(
@@ -1657,8 +1749,9 @@ def post_language_practice_chat(
     node_id: str,
     req: LanguageChatRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> LanguageChatResponse:
-    course_row, node_row = _load_course_and_node(conn, course_id, node_id)
+    course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     result = run_language_practice_chat_with_ai(
         course_title=course_row["title"],
         node_title=node_row["title"],
@@ -1670,7 +1763,7 @@ def post_language_practice_chat(
         turn_index=req.turn_index,
         start=req.start,
         finish=req.finish,
-        preferred_provider=_profile_ai_provider(conn),
+        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
         mode=req.mode,
     )
     return LanguageChatResponse.model_validate(result)
@@ -1700,27 +1793,32 @@ def post_register_oral_exam(
     node_id: str,
     req: OralExamRegisterRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> OralExamRegisterResponse:
     """Registra el resultado de la simulacion oral exam_3parts como intento valido del nodo (>= 7.0 cuenta)."""
-    course_row, _node_row = _load_course_and_node(conn, course_id, node_id)
-    real_course_id = course_row["id"]
+    course_row, _node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
+    real_course_id = str(course_row["id"])
 
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    prof_row = conn.execute("SELECT cooldown_mode FROM user_profile WHERE id = 1;").fetchone()
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
+    prof_row = conn.execute(
+        "SELECT cooldown_mode FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
+    ).fetchone()
     cooldown_mode = req.cooldown_mode or (prof_row["cooldown_mode"] if prof_row else "semester")
 
     conn.execute(
         """
-        INSERT OR IGNORE INTO node_progress (
-            course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
+        INSERT INTO node_progress (
+            user_id, course_id, node_id, mastery_level, next_review_at, training_reps, best_score, consecutive_fails
         )
-        VALUES (?, ?, 0, NULL, 0, 0, 0);
+        VALUES (?, ?, ?, 0, NULL, 0, 0, 0)
+        ON CONFLICT(user_id, course_id, node_id) DO NOTHING;
         """,
-        (real_course_id, node_id),
+        (current_user.id, real_course_id, node_id),
     )
     prog_row = conn.execute(
-        "SELECT * FROM node_progress WHERE course_id = ? AND node_id = ?;",
-        (real_course_id, node_id),
+        "SELECT * FROM node_progress WHERE user_id = ? AND course_id = ? AND node_id = ?;",
+        (current_user.id, real_course_id, node_id),
     ).fetchone()
     assert prog_row is not None
     prog_keys = set(prog_row.keys())
@@ -1745,7 +1843,7 @@ def post_register_oral_exam(
         UPDATE node_progress
         SET mastery_level = ?, next_review_at = ?, training_reps = ?, best_score = ?,
             last_score = ?, last_practiced_at = ?, consecutive_fails = ?
-        WHERE course_id = ? AND node_id = ?;
+        WHERE user_id = ? AND course_id = ? AND node_id = ?;
         """,
         (
             result.mastery_level,
@@ -1755,6 +1853,7 @@ def post_register_oral_exam(
             result.score,
             now_iso,
             result.consecutive_fails,
+            current_user.id,
             real_course_id,
             node_id,
         ),
@@ -1762,11 +1861,12 @@ def post_register_oral_exam(
     conn.execute(
         """
         INSERT INTO evaluation_attempts (
-            course_id, node_id, answers_json, score, passed, counted_mastery, feedback_json, created_at
+            user_id, course_id, node_id, answers_json, score, passed, counted_mastery, feedback_json, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """,
         (
+            current_user.id,
             real_course_id,
             node_id,
             json.dumps(["[oral_exam_3parts]"], ensure_ascii=False),

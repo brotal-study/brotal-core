@@ -1,9 +1,22 @@
--- Brotal schema v0.1 (fuente de verdad del DDL). Ver CONTRATO-V0.1 seccion 4.
+-- Brotal schema multiusuario (SQLite local + migracion idempotente).
 PRAGMA foreign_keys = ON;
 
--- 1. Perfil local (1 fila por instalación, sin login)
+-- 0. Usuarios (local usa id='local'; en Cloud se auto-aprovisiona desde JWT Supabase)
+CREATE TABLE IF NOT EXISTS users (
+  id                TEXT PRIMARY KEY,
+  email             TEXT,
+  display_name      TEXT NOT NULL DEFAULT 'Estudiante',
+  role              TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'teacher', 'admin')),
+  plan              TEXT NOT NULL DEFAULT 'local'   CHECK (plan IN ('local', 'free', 'plus')),
+  plan_expires_at   TEXT,
+  plan_source       TEXT,
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 1. Perfil de usuario (1 fila por user_id; id=1 conservado por retrocompatibilidad)
 CREATE TABLE IF NOT EXISTS user_profile (
-  id                INTEGER PRIMARY KEY CHECK (id = 1),
+  user_id           TEXT PRIMARY KEY DEFAULT 'local',
+  id                INTEGER NOT NULL DEFAULT 1,
   display_name      TEXT NOT NULL DEFAULT 'Estudiante',
   career_id         TEXT,                         -- NULL si es autodidacta
   curriculum_mode   TEXT NOT NULL DEFAULT 'realistic' CHECK (curriculum_mode IN ('realistic', 'free')),
@@ -15,16 +28,19 @@ CREATE TABLE IF NOT EXISTS user_profile (
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 2. Malla cargada localmente (caché del CareerManifest o malla propia)
+-- 2. Malla cargada por usuario (cache del CareerManifest o malla propia)
 CREATE TABLE IF NOT EXISTS installed_careers (
-  id                TEXT PRIMARY KEY,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  id                TEXT NOT NULL,
   manifest_json     TEXT NOT NULL,
-  installed_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  installed_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, id)
 );
 
--- 3. Ramos del usuario (conectados a malla o libres)
+-- 3. Ramos del usuario (conectados a malla o libres; llave compuesta para aislamiento)
 CREATE TABLE IF NOT EXISTS courses (
-  id                TEXT PRIMARY KEY,             -- ej. "cl-pucv-inf2324-ccna1" o uuid local
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  id                TEXT NOT NULL,                -- ej. "cl-pucv-inf2324-ccna1" o uuid local
   career_id         TEXT,                         -- NULL si es ramo libre
   course_code       TEXT,                         -- ej. "INF2324"
   title             TEXT NOT NULL,
@@ -36,13 +52,19 @@ CREATE TABLE IF NOT EXISTS courses (
   created_year      INTEGER,
   updated_year      INTEGER,
   pack_metadata_json TEXT,
-  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, id)
 );
 
--- 4. Nodos del árbol de habilidades por ramo
+CREATE INDEX IF NOT EXISTS idx_courses_user_code ON courses (user_id, course_code);
+CREATE INDEX IF NOT EXISTS idx_courses_user_career ON courses (user_id, career_id);
+
+-- 4. Nodos del arbol de habilidades por usuario y ramo
 CREATE TABLE IF NOT EXISTS course_nodes (
+  user_id           TEXT NOT NULL DEFAULT 'local',
   id                TEXT NOT NULL,
-  course_id         TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+  course_id         TEXT NOT NULL,
+  position          INTEGER NOT NULL DEFAULT 0,
   parent_ids_json   TEXT NOT NULL DEFAULT '[]',
   branch            TEXT NOT NULL DEFAULT 'theory' CHECK (branch IN ('theory', 'practice')),
   block_label       TEXT,
@@ -51,11 +73,13 @@ CREATE TABLE IF NOT EXISTS course_nodes (
   story_script      TEXT,
   eval_prompts_json TEXT NOT NULL DEFAULT '[]',
   storyboard_json   TEXT,
-  PRIMARY KEY (course_id, id)
+  PRIMARY KEY (user_id, course_id, id),
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
 );
 
--- 5. Progreso pedagógico honesto (Retención 0/3->3/3 vs Entrenamiento Reps/Best)
+-- 5. Progreso pedagogico honesto (Retencion 0/3->3/3 vs Entrenamiento Reps/Best)
 CREATE TABLE IF NOT EXISTS node_progress (
+  user_id           TEXT NOT NULL DEFAULT 'local',
   course_id         TEXT NOT NULL,
   node_id           TEXT NOT NULL,
   mastery_level     INTEGER NOT NULL DEFAULT 0 CHECK (mastery_level BETWEEN 0 AND 3),
@@ -65,72 +89,85 @@ CREATE TABLE IF NOT EXISTS node_progress (
   last_score        REAL,
   last_practiced_at TEXT,
   consecutive_fails INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (course_id, node_id),
-  FOREIGN KEY (course_id, node_id) REFERENCES course_nodes(course_id, id) ON DELETE CASCADE
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
 );
 
--- 6. Historial de intentos a ciegas (auditoría + futura analítica de patrones)
+-- 6. Historial de intentos a ciegas (auditoria + futura analitica de patrones)
 CREATE TABLE IF NOT EXISTS evaluation_attempts (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id           TEXT NOT NULL DEFAULT 'local',
   course_id         TEXT NOT NULL,
   node_id           TEXT NOT NULL,
   answers_json      TEXT NOT NULL,
   score             REAL NOT NULL,                -- 1.0 a 10.0
   passed            INTEGER NOT NULL,             -- 1 si score >= 7.0
-  counted_mastery   INTEGER NOT NULL,             -- 1 si subió 0/3->3/3, 0 si fue entrenamiento en cooldown
+  counted_mastery   INTEGER NOT NULL,             -- 1 si subio 0/3->3/3, 0 si fue entrenamiento en cooldown
   feedback_json     TEXT NOT NULL,
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS idx_eval_attempts_user_course ON evaluation_attempts (user_id, course_id, node_id);
+
 -- 7. Memoria acotada del Chat Tutor transversal por ramo
 CREATE TABLE IF NOT EXISTS chat_messages (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  course_id         TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
   node_id           TEXT,                         -- contexto de pantalla actual
   role              TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
   content           TEXT NOT NULL,
-  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
 );
 
--- 8. Índice local FTS5 de apuntes subidos por el usuario (BYOF, nunca sale del PC)
+CREATE INDEX IF NOT EXISTS idx_chat_messages_user_course ON chat_messages (user_id, course_id, id);
+
+-- 8. Indice local FTS5 de apuntes subidos por el usuario (BYOF, aislado por user_id)
 CREATE VIRTUAL TABLE IF NOT EXISTS local_chunks_fts USING fts5(
+  user_id UNINDEXED,
   course_id UNINDEXED,
   source_file,
   section_title,
   content
 );
 
--- 9. Ruta de preparación para examen por ramo (v1.1.2)
+-- 9. Ruta de preparacion para examen por usuario y ramo (v1.1.2)
 CREATE TABLE IF NOT EXISTS exam_routes (
-  course_id         TEXT PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
   exam_date         TEXT NOT NULL,
   hours_per_day     REAL NOT NULL DEFAULT 3.0,
   goal              TEXT NOT NULL DEFAULT '',
   exam_topics       TEXT NOT NULL DEFAULT '',
   route_json        TEXT NOT NULL,
   provider          TEXT NOT NULL DEFAULT 'local_fallback',
-  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, course_id),
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
 );
 
 -- 10. Animaciones explicativas auto-adaptativas por nodo (v1.2.2)
 CREATE TABLE IF NOT EXISTS node_storyboards (
+  user_id           TEXT NOT NULL DEFAULT 'local',
   course_id         TEXT NOT NULL,
   node_id           TEXT NOT NULL,
   variant           TEXT NOT NULL,
   storyboard_json   TEXT NOT NULL,
   provider          TEXT NOT NULL DEFAULT 'local_fallback',
   updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (course_id, node_id),
-  FOREIGN KEY (course_id, node_id) REFERENCES course_nodes(course_id, id) ON DELETE CASCADE
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
 );
 
 -- 11. Mini-video narrado en Modo Cine de 5 actos por nodo (v1.2.4)
 CREATE TABLE IF NOT EXISTS node_cinema_reels (
-    course_id TEXT NOT NULL,
-    node_id TEXT NOT NULL,
-    reel_json TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT 'local_fallback',
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (course_id, node_id),
-    FOREIGN KEY (course_id, node_id) REFERENCES course_nodes(course_id, id) ON DELETE CASCADE
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  reel_json         TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT 'local_fallback',
+  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
 );

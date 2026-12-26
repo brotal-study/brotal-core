@@ -1,21 +1,24 @@
-"""Instalar, exportar y archivar Course Packs y gestionar mallas (Issue #3).
+"""Instalar, exportar y archivar Course Packs y gestionar mallas (Issue #3 / multiusuario).
 
 Contrato:
-- install_pack(conn, pack: dict) -> course_id: inserta courses (source_type='pack', status='active'),
-  course_nodes y node_progress (mastery_level=0) para cada nodo. Debe ser idempotente.
-- archive_course(conn, course_id): status='archived', borra cache pesada (audios TTS, chunks FTS) y
-  CONSERVA node_progress y evaluation_attempts.
-- export_pack(conn, course_id) -> dict: pack.json limpio; nunca incluye archivos originales ni rutas locales.
-- bulk_status(conn, career_id, up_to_semester, status): marca los ramos de S1..N.
+- install_pack(conn, pack: dict, *, user_id='local') -> course_id: inserta courses
+  (source_type='pack', status='active'), course_nodes y node_progress (mastery_level=0)
+  para cada nodo del usuario. Debe ser idempotente.
+- archive_course(conn, course_id, *, user_id='local'): status='archived', borra cache pesada
+  (audios TTS locales, chunks) y CONSERVA node_progress y evaluation_attempts.
+- export_pack(conn, course_id, *, user_id='local') -> dict: pack.json limpio; nunca incluye
+  archivos originales ni rutas locales.
+- bulk_status(conn, career_id, up_to_semester, status, *, user_id='local'): marca los ramos S1..N.
 """
 from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
 from typing import Any
 
 from app.config import fixtures_dir, legacy_tts_cache_dir, tts_cache_dir
+from app.db.adapter import DbConnection, DbRowLike
+from app.db.chunk_store import ChunkSearchStore
 from app.schemas.career import CareerManifest
 from app.schemas.pack import CoursePack, PackMetadata
 
@@ -34,10 +37,15 @@ def load_fixture_pack() -> CoursePack:
     return CoursePack.model_validate(data)
 
 
-def ensure_career_installed(conn: sqlite3.Connection, career_id: str) -> CareerManifest | None:
+def ensure_career_installed(
+    conn: DbConnection,
+    career_id: str,
+    *,
+    user_id: str = "local",
+) -> CareerManifest | None:
     row = conn.execute(
-        "SELECT manifest_json FROM installed_careers WHERE id = ?;",
-        (career_id,),
+        "SELECT manifest_json FROM installed_careers WHERE user_id = ? AND id = ?;",
+        (user_id, career_id),
     ).fetchone()
     if row is not None:
         return CareerManifest.model_validate(json.loads(row["manifest_json"]))
@@ -48,43 +56,72 @@ def ensure_career_installed(conn: sqlite3.Connection, career_id: str) -> CareerM
 
     conn.execute(
         """
-        INSERT OR REPLACE INTO installed_careers (id, manifest_json)
-        VALUES (?, ?);
+        INSERT INTO installed_careers (user_id, id, manifest_json, installed_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id, id) DO UPDATE SET
+            manifest_json = excluded.manifest_json,
+            installed_at = CURRENT_TIMESTAMP;
         """,
-        (demo.id, json.dumps(demo.model_dump(exclude_none=True), ensure_ascii=False)),
+        (user_id, demo.id, json.dumps(demo.model_dump(exclude_none=True), ensure_ascii=False)),
     )
     conn.commit()
     return demo
 
 
-def resolve_course_row(conn: sqlite3.Connection, course_id_or_code: str) -> sqlite3.Row | None:
+def resolve_course_row(
+    conn: DbConnection,
+    course_id_or_code: str,
+    *,
+    user_id: str = "local",
+) -> DbRowLike | None:
     row = conn.execute(
         """
         SELECT * FROM courses
-        WHERE id = ? OR course_code = ?
+        WHERE user_id = ? AND (id = ? OR course_code = ?)
         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
                  CASE WHEN source_type = 'pack' THEN 0 ELSE 1 END
         LIMIT 1;
         """,
-        (course_id_or_code, course_id_or_code, course_id_or_code),
+        (user_id, course_id_or_code, course_id_or_code, course_id_or_code),
     ).fetchone()
     return row
 
 
-def reset_course_tree_state(conn: sqlite3.Connection, course_id: str) -> None:
+def reset_course_tree_state(
+    conn: DbConnection,
+    course_id: str,
+    *,
+    user_id: str = "local",
+) -> None:
     """Limpia progreso, nodos y caches derivados de un ramo antes de un reemplazo completo."""
-    conn.execute("DELETE FROM node_storyboards WHERE course_id = ?;", (course_id,))
-    conn.execute("DELETE FROM node_cinema_reels WHERE course_id = ?;", (course_id,))
-    conn.execute("DELETE FROM exam_routes WHERE course_id = ?;", (course_id,))
-    conn.execute("DELETE FROM node_progress WHERE course_id = ?;", (course_id,))
-    conn.execute("DELETE FROM course_nodes WHERE course_id = ?;", (course_id,))
+    conn.execute(
+        "DELETE FROM node_storyboards WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    )
+    conn.execute(
+        "DELETE FROM node_cinema_reels WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    )
+    conn.execute(
+        "DELETE FROM exam_routes WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    )
+    conn.execute(
+        "DELETE FROM node_progress WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    )
+    conn.execute(
+        "DELETE FROM course_nodes WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    )
 
 
 def install_pack(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     pack: dict[str, Any],
     *,
     reset_existing: bool = False,
+    user_id: str = "local",
 ) -> str:
     """Valida e instala un CoursePack de forma idempotente y lo deja en estado 'active'.
 
@@ -101,21 +138,27 @@ def install_pack(
 
     # Si existia una fila placeholder local solo por codigo (ej. de bulk_status), consolidar en course_id
     placeholder = conn.execute(
-        "SELECT id FROM courses WHERE course_code = ? AND id != ? AND source_type = 'local';",
-        (validated.course_code, course_id),
+        """
+        SELECT id FROM courses
+        WHERE user_id = ? AND course_code = ? AND id != ? AND source_type = 'local';
+        """,
+        (user_id, validated.course_code, course_id),
     ).fetchone()
     if placeholder is not None:
-        conn.execute("DELETE FROM courses WHERE id = ?;", (placeholder["id"],))
+        conn.execute(
+            "DELETE FROM courses WHERE user_id = ? AND id = ?;",
+            (user_id, placeholder["id"]),
+        )
 
     conn.execute(
         """
         INSERT INTO courses (
-            id, career_id, course_code, title, engine_type,
+            user_id, id, career_id, course_code, title, engine_type,
             status, source_type, pack_version, created_year, updated_year,
             pack_metadata_json, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, 'active', 'pack', ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(id) DO UPDATE SET
+        VALUES (?, ?, ?, ?, ?, ?, 'active', 'pack', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id, id) DO UPDATE SET
             career_id = excluded.career_id,
             course_code = excluded.course_code,
             title = excluded.title,
@@ -129,6 +172,7 @@ def install_pack(
             updated_at = CURRENT_TIMESTAMP;
         """,
         (
+            user_id,
             course_id,
             career_id,
             validated.course_code,
@@ -142,29 +186,30 @@ def install_pack(
     )
 
     if reset_existing:
-        reset_course_tree_state(conn, course_id)
+        reset_course_tree_state(conn, course_id, user_id=user_id)
     else:
         new_node_ids = [n.id for n in validated.nodes]
         if new_node_ids:
             placeholders = ",".join("?" for _ in new_node_ids)
             conn.execute(
-                f"DELETE FROM course_nodes WHERE course_id = ? AND id NOT IN ({placeholders});",
-                (course_id, *new_node_ids),
+                f"DELETE FROM course_nodes WHERE user_id = ? AND course_id = ? AND id NOT IN ({placeholders});",
+                (user_id, course_id, *new_node_ids),
             )
             conn.execute(
-                f"DELETE FROM node_progress WHERE course_id = ? AND node_id NOT IN ({placeholders});",
-                (course_id, *new_node_ids),
+                f"DELETE FROM node_progress WHERE user_id = ? AND course_id = ? AND node_id NOT IN ({placeholders});",
+                (user_id, course_id, *new_node_ids),
             )
 
-    for node in validated.nodes:
+    for position, node in enumerate(validated.nodes):
         conn.execute(
             """
             INSERT INTO course_nodes (
-                id, course_id, parent_ids_json, branch, block_label,
+                user_id, id, course_id, position, parent_ids_json, branch, block_label,
                 title, summary, story_script, eval_prompts_json, storyboard_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(course_id, id) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, course_id, id) DO UPDATE SET
+                position = excluded.position,
                 parent_ids_json = excluded.parent_ids_json,
                 branch = excluded.branch,
                 block_label = excluded.block_label,
@@ -175,8 +220,10 @@ def install_pack(
                 storyboard_json = excluded.storyboard_json;
             """,
             (
+                user_id,
                 node.id,
                 course_id,
+                position,
                 json.dumps(node.parent_ids, ensure_ascii=False),
                 node.branch,
                 node.block,
@@ -189,13 +236,14 @@ def install_pack(
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO node_progress (
-                course_id, node_id, mastery_level, next_review_at,
+            INSERT INTO node_progress (
+                user_id, course_id, node_id, mastery_level, next_review_at,
                 training_reps, best_score, last_score, last_practiced_at
             )
-            VALUES (?, ?, 0, NULL, 0, 0, NULL, NULL);
+            VALUES (?, ?, ?, 0, NULL, 0, 0, NULL, NULL)
+            ON CONFLICT(user_id, course_id, node_id) DO NOTHING;
             """,
-            (course_id, node.id),
+            (user_id, course_id, node.id),
         )
 
     conn.commit()
@@ -203,24 +251,32 @@ def install_pack(
 
 
 def append_nodes_to_course(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     course_id: str,
     new_nodes: list[dict[str, Any]],
+    *,
+    user_id: str = "local",
 ) -> int:
     """Inserta nodos nuevos en un ramo existente sin borrar nodos previos ni su progreso 0/3->3/3."""
     from app.schemas.pack import PackNode
 
     validated_nodes = [PackNode.model_validate(n) for n in new_nodes]
+    pos_row = conn.execute(
+        "SELECT COALESCE(MAX(position), -1) AS max_pos FROM course_nodes WHERE user_id = ? AND course_id = ?;",
+        (user_id, course_id),
+    ).fetchone()
+    base_pos = int(pos_row["max_pos"]) + 1 if pos_row and pos_row["max_pos"] is not None else 0
+
     added = 0
-    for node in validated_nodes:
+    for offset, node in enumerate(validated_nodes):
         conn.execute(
             """
             INSERT INTO course_nodes (
-                id, course_id, parent_ids_json, branch, block_label,
+                user_id, id, course_id, position, parent_ids_json, branch, block_label,
                 title, summary, story_script, eval_prompts_json, storyboard_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(course_id, id) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, course_id, id) DO UPDATE SET
                 parent_ids_json = excluded.parent_ids_json,
                 branch = excluded.branch,
                 block_label = excluded.block_label,
@@ -231,8 +287,10 @@ def append_nodes_to_course(
                 storyboard_json = excluded.storyboard_json;
             """,
             (
+                user_id,
                 node.id,
                 course_id,
+                base_pos + offset,
                 json.dumps(node.parent_ids, ensure_ascii=False),
                 node.branch,
                 node.block,
@@ -245,65 +303,82 @@ def append_nodes_to_course(
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO node_progress (
-                course_id, node_id, mastery_level, next_review_at,
+            INSERT INTO node_progress (
+                user_id, course_id, node_id, mastery_level, next_review_at,
                 training_reps, best_score, last_score, last_practiced_at
             )
-            VALUES (?, ?, 0, NULL, 0, 0, NULL, NULL);
+            VALUES (?, ?, ?, 0, NULL, 0, 0, NULL, NULL)
+            ON CONFLICT(user_id, course_id, node_id) DO NOTHING;
             """,
-            (course_id, node.id),
+            (user_id, course_id, node.id),
         )
         added += 1
 
     conn.execute(
-        "UPDATE courses SET status = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-        (course_id,),
+        "UPDATE courses SET status = 'active', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?;",
+        (user_id, course_id),
     )
     conn.commit()
     return added
 
 
-def archive_course(conn: sqlite3.Connection, course_id: str) -> None:
-    """Marca el ramo como 'archived', borra cache TTS y chunks FTS, y conserva node_progress."""
-    row = resolve_course_row(conn, course_id)
+def archive_course(
+    conn: DbConnection,
+    course_id: str,
+    *,
+    user_id: str = "local",
+) -> None:
+    """Marca el ramo como 'archived', borra cache TTS local y chunks del usuario, y conserva node_progress."""
+    row = resolve_course_row(conn, course_id, user_id=user_id)
     if row is None:
         raise KeyError(f"Course '{course_id}' not found")
 
-    real_id = row["id"]
+    real_id = str(row["id"])
     conn.execute(
-        "UPDATE courses SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-        (real_id,),
+        "UPDATE courses SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?;",
+        (user_id, real_id),
     )
-    conn.execute("DELETE FROM local_chunks_fts WHERE course_id = ?;", (real_id,))
+    chunk_keys = [real_id]
     if row["course_code"]:
-        conn.execute("DELETE FROM local_chunks_fts WHERE course_id = ?;", (row["course_code"],))
+        chunk_keys.append(str(row["course_code"]))
+    ChunkSearchStore(conn).delete_course_chunks(user_id=user_id, course_keys=chunk_keys)
 
-    for cache_root in (tts_cache_dir(), legacy_tts_cache_dir()):
-        if not cache_root.exists():
-            continue
-        for key in {real_id, course_id, row["course_code"] or ""}:
-            if not key:
+    if user_id == "local":
+        for cache_root in (tts_cache_dir(), legacy_tts_cache_dir()):
+            if not cache_root.exists():
                 continue
-            course_cache_dir = cache_root / key
-            if course_cache_dir.is_dir():
-                shutil.rmtree(course_cache_dir, ignore_errors=True)
-            for f in cache_root.glob(f"{key}_*"):
-                if f.is_file():
-                    f.unlink(missing_ok=True)
+            for key in {real_id, course_id, row["course_code"] or ""}:
+                if not key:
+                    continue
+                course_cache_dir = cache_root / key
+                if course_cache_dir.is_dir():
+                    shutil.rmtree(course_cache_dir, ignore_errors=True)
+                for f in cache_root.glob(f"{key}_*"):
+                    if f.is_file():
+                        f.unlink(missing_ok=True)
 
     conn.commit()
 
 
-def export_pack(conn: sqlite3.Connection, course_id: str) -> dict[str, Any]:
+def export_pack(
+    conn: DbConnection,
+    course_id: str,
+    *,
+    user_id: str = "local",
+) -> dict[str, Any]:
     """Exporta un pack.json limpio validado contra CoursePack, sin rutas ni archivos privados."""
-    row = resolve_course_row(conn, course_id)
+    row = resolve_course_row(conn, course_id, user_id=user_id)
     if row is None:
         raise KeyError(f"Course '{course_id}' not found")
 
-    real_id = row["id"]
+    real_id = str(row["id"])
     node_rows = conn.execute(
-        "SELECT * FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
-        (real_id,),
+        """
+        SELECT * FROM course_nodes
+        WHERE user_id = ? AND course_id = ?
+        ORDER BY position ASC, id ASC;
+        """,
+        (user_id, real_id),
     ).fetchall()
     if not node_rows:
         raise ValueError(f"Course '{course_id}' has no nodes to export")
@@ -365,16 +440,18 @@ def export_pack(conn: sqlite3.Connection, course_id: str) -> dict[str, Any]:
 
 
 def bulk_status(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     career_id: str,
     up_to_semester: int,
     status: str = "passed",
+    *,
+    user_id: str = "local",
 ) -> int:
     """Marca los ramos no opcionales de S1..up_to_semester con `status` y devuelve cuantos cambiaron."""
     if status not in ("pending", "active", "passed", "archived"):
         raise ValueError(f"Invalid status '{status}'")
 
-    manifest = ensure_career_installed(conn, career_id)
+    manifest = ensure_career_installed(conn, career_id, user_id=user_id)
     if manifest is None:
         raise KeyError(f"Career '{career_id}' not found")
 
@@ -385,12 +462,12 @@ def bulk_status(
         for course in sem.courses:
             if course.optional:
                 continue
-            existing = resolve_course_row(conn, course.code)
+            existing = resolve_course_row(conn, course.code, user_id=user_id)
             if existing is not None:
                 if existing["status"] != status:
                     conn.execute(
-                        "UPDATE courses SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-                        (status, existing["id"]),
+                        "UPDATE courses SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?;",
+                        (status, user_id, existing["id"]),
                     )
                     changed += 1
             else:
@@ -398,11 +475,11 @@ def bulk_status(
                     conn.execute(
                         """
                         INSERT INTO courses (
-                            id, career_id, course_code, title, engine_type, status, source_type
+                            user_id, id, career_id, course_code, title, engine_type, status, source_type
                         )
-                        VALUES (?, ?, ?, ?, 'concept_tree', ?, 'local');
+                        VALUES (?, ?, ?, ?, ?, 'concept_tree', ?, 'local');
                         """,
-                        (course.code, career_id, course.code, course.name, status),
+                        (user_id, course.code, career_id, course.code, course.name, status),
                     )
                     changed += 1
 

@@ -10,14 +10,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import CORS_ORIGINS, REPO_ROOT, get_app_version
-from app.db.database import init_db
+from app.db.database import close_db_pool, init_db
 from app.routers import chat, courses, profile, registry, settings, study, system
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
-    yield
+    try:
+        yield
+    finally:
+        close_db_pool()
 
 
 app = FastAPI(title="Brotal API", version=get_app_version(), lifespan=lifespan)

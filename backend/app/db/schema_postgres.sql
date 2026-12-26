@@ -1,0 +1,187 @@
+-- Brotal Cloud schema multiusuario para PostgreSQL (Supabase / Postgres >= 14).
+-- Equivalente 1:1 a schema.sql con aislamiento estricto por user_id y busqueda full-text GIN.
+
+-- 0. Usuarios (auto-aprovisionados desde JWT Supabase Auth)
+CREATE TABLE IF NOT EXISTS users (
+  id                TEXT PRIMARY KEY,
+  email             TEXT,
+  display_name      TEXT NOT NULL DEFAULT 'Estudiante',
+  role              TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'teacher', 'admin')),
+  plan              TEXT NOT NULL DEFAULT 'free'    CHECK (plan IN ('local', 'free', 'plus')),
+  plan_expires_at   TIMESTAMPTZ,
+  plan_source       TEXT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
+
+-- 1. Perfil por usuario (llave primaria user_id; id=1 conservado por retrocompatibilidad API)
+CREATE TABLE IF NOT EXISTS user_profile (
+  user_id           TEXT PRIMARY KEY DEFAULT 'local',
+  id                INTEGER NOT NULL DEFAULT 1,
+  display_name      TEXT NOT NULL DEFAULT 'Estudiante',
+  career_id         TEXT,
+  curriculum_mode   TEXT NOT NULL DEFAULT 'realistic' CHECK (curriculum_mode IN ('realistic', 'free')),
+  cooldown_mode     TEXT NOT NULL DEFAULT 'semester'  CHECK (cooldown_mode IN ('semester', 'urgency')),
+  theme             TEXT NOT NULL DEFAULT 'dark'      CHECK (theme IN ('dark', 'light')),
+  ai_provider       TEXT NOT NULL DEFAULT 'auto',
+  explanation_style TEXT NOT NULL DEFAULT 'narrative' CHECK (explanation_style IN ('narrative', 'direct', 'structured')),
+  question_style    TEXT NOT NULL DEFAULT 'direct'    CHECK (question_style IN ('direct', 'scenario')),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. Mallas cargadas por usuario
+CREATE TABLE IF NOT EXISTS installed_careers (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  id                TEXT NOT NULL,
+  manifest_json     TEXT NOT NULL,
+  installed_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, id)
+);
+
+-- 3. Ramos del usuario (llave compuesta para permitir mismos course_id entre estudiantes)
+CREATE TABLE IF NOT EXISTS courses (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  id                TEXT NOT NULL,
+  career_id         TEXT,
+  course_code       TEXT,
+  title             TEXT NOT NULL,
+  engine_type       TEXT NOT NULL DEFAULT 'concept_tree',
+  dominant_language TEXT,
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'passed', 'archived')),
+  source_type       TEXT NOT NULL DEFAULT 'local'   CHECK (source_type IN ('pack', 'local')),
+  pack_version      TEXT,
+  created_year      INTEGER,
+  updated_year      INTEGER,
+  pack_metadata_json TEXT,
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_courses_user_code ON courses (user_id, course_code);
+CREATE INDEX IF NOT EXISTS idx_courses_user_career ON courses (user_id, career_id);
+
+-- 4. Nodos del arbol de habilidades por usuario y ramo
+CREATE TABLE IF NOT EXISTS course_nodes (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  id                TEXT NOT NULL,
+  course_id         TEXT NOT NULL,
+  position          INTEGER NOT NULL DEFAULT 0,
+  parent_ids_json   TEXT NOT NULL DEFAULT '[]',
+  branch            TEXT NOT NULL DEFAULT 'theory' CHECK (branch IN ('theory', 'practice')),
+  block_label       TEXT,
+  title             TEXT NOT NULL,
+  summary           TEXT,
+  story_script      TEXT,
+  eval_prompts_json TEXT NOT NULL DEFAULT '[]',
+  storyboard_json   TEXT,
+  PRIMARY KEY (user_id, course_id, id),
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
+);
+
+-- 5. Progreso pedagogico por usuario, ramo y nodo
+CREATE TABLE IF NOT EXISTS node_progress (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  mastery_level     INTEGER NOT NULL DEFAULT 0 CHECK (mastery_level BETWEEN 0 AND 3),
+  next_review_at    TIMESTAMPTZ,
+  training_reps     INTEGER NOT NULL DEFAULT 0,
+  best_score        DOUBLE PRECISION NOT NULL DEFAULT 0,
+  last_score        DOUBLE PRECISION,
+  last_practiced_at TIMESTAMPTZ,
+  consecutive_fails INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
+);
+
+-- 6. Historial de intentos a ciegas por usuario
+CREATE TABLE IF NOT EXISTS evaluation_attempts (
+  id                BIGSERIAL PRIMARY KEY,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  answers_json      TEXT NOT NULL,
+  score             DOUBLE PRECISION NOT NULL,
+  passed            INTEGER NOT NULL,
+  counted_mastery   INTEGER NOT NULL,
+  feedback_json     TEXT NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_attempts_user_course ON evaluation_attempts (user_id, course_id, node_id);
+
+-- 7. Memoria del Chat Tutor por usuario y ramo
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id                BIGSERIAL PRIMARY KEY,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT,
+  role              TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content           TEXT NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_user_course ON chat_messages (user_id, course_id, id);
+
+-- 8. Chunks de apuntes por usuario con busqueda full-text en espanol (tsvector + GIN)
+CREATE TABLE IF NOT EXISTS course_chunks (
+  id                BIGSERIAL PRIMARY KEY,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  source_file       TEXT NOT NULL,
+  section_title     TEXT NOT NULL DEFAULT '',
+  content           TEXT NOT NULL,
+  tsv               tsvector GENERATED ALWAYS AS (
+    to_tsvector(
+      'spanish',
+      COALESCE(source_file, '') || ' ' || COALESCE(section_title, '') || ' ' || COALESCE(content, '')
+    )
+  ) STORED,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_course_chunks_user_course ON course_chunks (user_id, course_id);
+CREATE INDEX IF NOT EXISTS idx_course_chunks_user_course_file ON course_chunks (user_id, course_id, source_file);
+CREATE INDEX IF NOT EXISTS idx_course_chunks_tsv_gin ON course_chunks USING GIN (tsv);
+
+-- 9. Ruta de preparacion para examen por usuario y ramo
+CREATE TABLE IF NOT EXISTS exam_routes (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  exam_date         TEXT NOT NULL,
+  hours_per_day     DOUBLE PRECISION NOT NULL DEFAULT 3.0,
+  goal              TEXT NOT NULL DEFAULT '',
+  exam_topics       TEXT NOT NULL DEFAULT '',
+  route_json        TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT 'local_fallback',
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, course_id),
+  FOREIGN KEY (user_id, course_id) REFERENCES courses(user_id, id) ON DELETE CASCADE
+);
+
+-- 10. Animaciones explicativas auto-adaptativas por usuario y nodo
+CREATE TABLE IF NOT EXISTS node_storyboards (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  variant           TEXT NOT NULL,
+  storyboard_json   TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT 'local_fallback',
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
+);
+
+-- 11. Mini-video narrado en Modo Cine de 5 actos por usuario y nodo
+CREATE TABLE IF NOT EXISTS node_cinema_reels (
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  reel_json         TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT 'local_fallback',
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, course_id, node_id),
+  FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
+);
