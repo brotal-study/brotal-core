@@ -766,6 +766,78 @@ class AiCompletion:
     text: str
     provider: str
     model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_microusd: int = 0
+
+
+# Tarifas de referencia estimadas en USD por 1M de tokens: (input_usd_per_1m, output_usd_per_1m).
+# Equivalencia exacta: 1 USD por 1M tokens == 1 microUSD por token.
+MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    # Groq
+    "llama-3.3-70b-versatile": (0.59, 0.79),
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "openai/gpt-oss-120b": (0.15, 0.60),
+    "openai/gpt-oss-20b": (0.075, 0.30),
+    # Gemini
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "gemini-flash-latest": (0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-2.0-flash-lite": (0.075, 0.30),
+}
+
+PROVIDER_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "groq": (0.59, 0.79),
+    "gemini": (0.30, 2.50),
+    "ollama": (0.0, 0.0),
+}
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _resolve_model_pricing(provider: str, model: str) -> tuple[float, float]:
+    prov = (provider or "").strip().lower()
+    if prov == "ollama":
+        return (0.0, 0.0)
+
+    norm_model = (model or "").strip().lower().removeprefix("models/")
+
+    if norm_model in MODEL_PRICING_USD_PER_1M:
+        return MODEL_PRICING_USD_PER_1M[norm_model]
+
+    for key in sorted(MODEL_PRICING_USD_PER_1M, key=len, reverse=True):
+        if norm_model.startswith((f"{key}-", f"{key}:")):
+            return MODEL_PRICING_USD_PER_1M[key]
+
+    return PROVIDER_DEFAULT_PRICING_USD_PER_1M.get(prov, (0.0, 0.0))
+
+
+def estimate_completion_cost_microusd(
+    provider: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> int:
+    """Estima el costo de una completacion en microUSD (1 USD = 1_000_000 microUSD)."""
+    safe_in = _safe_nonneg_int(input_tokens)
+    safe_out = _safe_nonneg_int(output_tokens)
+    if safe_in == 0 and safe_out == 0:
+        return 0
+    in_rate, out_rate = _resolve_model_pricing(provider, model)
+    if in_rate <= 0.0 and out_rate <= 0.0:
+        return 0
+    return round(safe_in * in_rate + safe_out * out_rate)
 
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -1137,7 +1209,19 @@ def call_groq(
         content = str(data["choices"][0]["message"]["content"]).strip()
         if not content:
             raise AiProviderError("Groq devolvio respuesta vacia")
-        return AiCompletion(text=content, provider="groq", model=candidate_model)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        input_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+        output_tokens = _safe_nonneg_int(usage.get("completion_tokens"))
+        return AiCompletion(
+            text=content,
+            provider="groq",
+            model=candidate_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_microusd=estimate_completion_cost_microusd(
+                "groq", candidate_model, input_tokens, output_tokens
+            ),
+        )
 
     last_err: str = "error desconocido"
     # 1. Intento principal
@@ -1241,7 +1325,19 @@ def call_gemini(
             if not text:
                 last_err = f"{candidate_model}: Gemini devolvio respuesta vacia"
                 continue
-            return AiCompletion(text=text, provider="gemini", model=candidate_model)
+            usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            input_tokens = _safe_nonneg_int(usage.get("promptTokenCount"))
+            output_tokens = _safe_nonneg_int(usage.get("candidatesTokenCount"))
+            return AiCompletion(
+                text=text,
+                provider="gemini",
+                model=candidate_model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                estimated_cost_microusd=estimate_completion_cost_microusd(
+                    "gemini", candidate_model, input_tokens, output_tokens
+                ),
+            )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             last_err = _sanitize_error_text(str(exc), api_key)
@@ -1290,7 +1386,16 @@ def call_ollama(
         text = str(data.get("message", {}).get("content", "")).strip()
         if not text:
             raise AiProviderError("Ollama devolvio respuesta vacia")
-        return AiCompletion(text=text, provider="ollama", model=chosen_model)
+        input_tokens = _safe_nonneg_int(data.get("prompt_eval_count"))
+        output_tokens = _safe_nonneg_int(data.get("eval_count"))
+        return AiCompletion(
+            text=text,
+            provider="ollama",
+            model=chosen_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_microusd=0,
+        )
     except Exception as exc:
         raise AiProviderError(f"Ollama fallo: {exc}") from exc
 

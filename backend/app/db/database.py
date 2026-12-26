@@ -3,7 +3,7 @@
 Contrato:
 - init_db() ejecuta app/db/schema.sql (idempotente, IF NOT EXISTS) y crea la fila id=1 de user_profile.
 - get_conn() entrega una conexion con PRAGMA foreign_keys=ON y row_factory=sqlite3.Row
-  (usable como dependencia de FastAPI).
+  (usable como dependencia de FastAPI; asume que init_db() ya corrio en el lifespan).
 """
 from __future__ import annotations
 
@@ -80,7 +80,6 @@ def init_db() -> None:
 
 
 def get_conn() -> Iterator[sqlite3.Connection]:
-    init_db()
     conn = _connect()
     try:
         yield conn
