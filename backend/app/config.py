@@ -31,6 +31,17 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
 
+DEFAULT_CLOUD_FREE_WEEKLY_UNITS = 100
+DEFAULT_CLOUD_PLUS_WEEKLY_UNITS = 700
+DEFAULT_CLOUD_FREE_WEEKLY_MICROUSD_CAP = 100_000
+DEFAULT_CLOUD_PLUS_WEEKLY_MICROUSD_CAP = 1_500_000
+DEFAULT_CLOUD_DAILY_BUDGET_USD = 1.50
+DEFAULT_CLOUD_QUOTA_TIMEZONE = "America/Santiago"
+DEFAULT_CLOUD_MAX_STT_BYTES = 2 * 1024 * 1024
+DEFAULT_CLOUD_MAX_STT_SECONDS = 45
+DEFAULT_CLOUD_DEGRADED_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_CLOUD_DEGRADED_GEMINI_MODEL = "gemini-2.5-flash-lite"
+
 
 def version_file_path() -> Path:
     return REPO_ROOT / "VERSION"
@@ -230,6 +241,98 @@ def get_supabase_jwks_url() -> str:
 def get_supabase_jwt_audience() -> str:
     """Devuelve la audiencia esperada del JWT (opcional; vacio permite default Supabase)."""
     return get_secret("SUPABASE_JWT_AUD", "")
+
+
+def get_cloud_free_weekly_units() -> int:
+    """Devuelve el limite semanal de unidades para usuarios Free en modo cloud."""
+    raw = get_secret("CLOUD_FREE_WEEKLY_UNITS", "")
+    if not raw:
+        return DEFAULT_CLOUD_FREE_WEEKLY_UNITS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_FREE_WEEKLY_UNITS
+
+
+def get_cloud_plus_weekly_units() -> int:
+    """Devuelve el limite semanal de unidades para usuarios Plus en modo cloud."""
+    raw = get_secret("CLOUD_PLUS_WEEKLY_UNITS", "")
+    if not raw:
+        return DEFAULT_CLOUD_PLUS_WEEKLY_UNITS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_PLUS_WEEKLY_UNITS
+
+
+def get_cloud_free_weekly_microusd_cap() -> int:
+    """Devuelve el tope semanal estimado en microUSD para usuarios Free (0 desactiva tope)."""
+    raw = get_secret("CLOUD_FREE_WEEKLY_MICROUSD_CAP", "")
+    if not raw:
+        return DEFAULT_CLOUD_FREE_WEEKLY_MICROUSD_CAP
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_FREE_WEEKLY_MICROUSD_CAP
+
+
+def get_cloud_plus_weekly_microusd_cap() -> int:
+    """Devuelve el tope semanal estimado en microUSD para usuarios Plus (0 desactiva tope)."""
+    raw = get_secret("CLOUD_PLUS_WEEKLY_MICROUSD_CAP", "")
+    if not raw:
+        return DEFAULT_CLOUD_PLUS_WEEKLY_MICROUSD_CAP
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_PLUS_WEEKLY_MICROUSD_CAP
+
+
+def get_cloud_daily_budget_usd() -> float:
+    """Devuelve el presupuesto diario global (USD) para generaciones Free en modo cloud."""
+    raw = get_secret("CLOUD_DAILY_BUDGET_USD", "")
+    if not raw:
+        return DEFAULT_CLOUD_DAILY_BUDGET_USD
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_DAILY_BUDGET_USD
+
+
+def get_cloud_quota_timezone() -> str:
+    """Devuelve la zona horaria IANA usada para el corte semanal lunes y presupuesto diario."""
+    return get_secret("CLOUD_QUOTA_TIMEZONE", DEFAULT_CLOUD_QUOTA_TIMEZONE)
+
+
+def get_cloud_max_stt_bytes() -> int:
+    """Devuelve el limite maximo en bytes para audio STT en modo cloud (default 2 MB)."""
+    raw = get_secret("CLOUD_MAX_STT_BYTES", "")
+    if not raw:
+        return DEFAULT_CLOUD_MAX_STT_BYTES
+    try:
+        return max(1024, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_MAX_STT_BYTES
+
+
+def get_cloud_max_stt_seconds() -> int:
+    """Devuelve la duracion maxima en segundos para audio STT en modo cloud (default 45 s)."""
+    raw = get_secret("CLOUD_MAX_STT_SECONDS", "")
+    if not raw:
+        return DEFAULT_CLOUD_MAX_STT_SECONDS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_CLOUD_MAX_STT_SECONDS
+
+
+def get_cloud_degraded_groq_model() -> str:
+    """Devuelve el modelo Groq economico usado cuando el circuit breaker entra en modo degradado."""
+    return get_secret("CLOUD_DEGRADED_GROQ_MODEL", DEFAULT_CLOUD_DEGRADED_GROQ_MODEL)
+
+
+def get_cloud_degraded_gemini_model() -> str:
+    """Devuelve el modelo Gemini economico usado cuando el circuit breaker entra en modo degradado."""
+    return get_secret("CLOUD_DEGRADED_GEMINI_MODEL", DEFAULT_CLOUD_DEGRADED_GEMINI_MODEL)
 
 
 APP_MODE: Literal["local", "cloud"] = get_app_mode()

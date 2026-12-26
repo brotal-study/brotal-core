@@ -19,13 +19,17 @@ from typing import Any
 
 import httpx
 
+from app.cloud.quota import is_degraded_model_mode, record_llm_usage
 from app.config import (
     DEFAULT_GROQ_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     FALLBACK_GROQ_MODEL,
     configured_providers,
+    get_cloud_degraded_gemini_model,
+    get_cloud_degraded_groq_model,
     get_secret,
+    is_cloud_mode,
 )
 from app.services.evaluator import evaluate_rubric
 from app.services.math_verifier import (
@@ -1161,6 +1165,14 @@ def transcribe_audio_with_groq(
         text = str(payload.get("text") or "").strip()
         if not text:
             raise AiProviderError("Groq Whisper devolvió una transcripción vacía.")
+        est_seconds = max(1, round(len(audio_bytes) / 16_000))
+        record_llm_usage(
+            provider="groq-whisper",
+            model=DEFAULT_GROQ_STT_MODEL,
+            input_tokens=0,
+            output_tokens=0,
+            cost_microusd=est_seconds * 11,
+        )
         return text
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AiProviderError) as exc:
         clean_err = _sanitize_error_text(str(exc), api_key)
@@ -1439,7 +1451,11 @@ def complete_chat(
 ) -> AiCompletion:
     """Ejecuta una completacion rotando entre los proveedores gratuitos disponibles."""
     status = configured_providers()
+    if is_cloud_mode():
+        status = {**status, "ollama": False}
     order = _provider_order(preferred_provider, status)
+    if is_cloud_mode():
+        order = [p for p in order if p != "ollama"]
     if not order:
         raise AiProviderError("No hay proveedores IA configurados (configura Groq, Gemini u Ollama)")
 
@@ -1453,6 +1469,10 @@ def complete_chat(
     ):
         order = ["gemini", *[p for p in order if p != "gemini"]]
 
+    degraded = is_degraded_model_mode()
+    degraded_groq = get_cloud_degraded_groq_model() if degraded else None
+    degraded_gemini = get_cloud_degraded_gemini_model() if degraded else None
+
     extra_kw: dict[str, Any] = {}
     if max_tokens is not None:
         extra_kw["max_tokens"] = max_tokens
@@ -1463,18 +1483,41 @@ def complete_chat(
     for provider in order:
         try:
             if provider == "groq":
-                return call_groq(
+                comp = call_groq(
+                    messages,
+                    model=degraded_groq,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    allow_small_fallback=True if degraded else allow_small_fallback,
+                    **extra_kw,
+                )
+            elif provider == "gemini":
+                comp = call_gemini(
+                    messages,
+                    model=degraded_gemini,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    **extra_kw,
+                )
+            elif provider == "ollama":
+                ollama_kw = {"timeout": timeout} if timeout is not None else {}
+                comp = call_ollama(
                     messages,
                     json_mode=json_mode,
                     temperature=temperature,
-                    allow_small_fallback=allow_small_fallback,
-                    **extra_kw,
+                    **ollama_kw,
                 )
-            if provider == "gemini":
-                return call_gemini(messages, json_mode=json_mode, temperature=temperature, **extra_kw)
-            if provider == "ollama":
-                ollama_kw = {"timeout": timeout} if timeout is not None else {}
-                return call_ollama(messages, json_mode=json_mode, temperature=temperature, **ollama_kw)
+            else:
+                continue
+
+            record_llm_usage(
+                provider=comp.provider,
+                model=comp.model,
+                input_tokens=comp.input_tokens,
+                output_tokens=comp.output_tokens,
+                cost_microusd=comp.estimated_cost_microusd,
+            )
+            return comp
         except (AiProviderError, httpx.HTTPError, ValueError, TypeError) as exc:
             errors.append(f"{provider}: {_sanitize_error_text(str(exc))}")
             continue
@@ -2489,6 +2532,116 @@ def evaluate_math_fallback_deterministic(
         "routing_suggestion": routing_suggestion,
         "provider": "local_fallback",
         "model": "local-fallback",
+    }
+
+
+def is_prompt_deterministic(prompt: dict[str, Any]) -> bool:
+    """Determina si un EvalPrompt individual puede verificarse 100% sin LLM."""
+    ct = str(prompt.get("challenge_type") or "concept").strip().lower()
+    if ct in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES:
+        return True
+    idata = prompt.get("interaction_data")
+    if not isinstance(idata, dict):
+        return False
+    if ct == "numeric_solve":
+        expected = idata.get("expected_value")
+        return isinstance(expected, (int, float)) and not isinstance(expected, bool)
+    if ct == "math_error":
+        steps = idata.get("steps")
+        return isinstance(steps, list) and len(steps) > 0
+    return False
+
+
+def is_evaluation_deterministic(eval_prompts: list[dict[str, Any]]) -> bool:
+    """Devuelve True solo si TODOS los prompts del nodo son verificables determinísticamente (0 u en Cloud)."""
+    return bool(eval_prompts) and all(is_prompt_deterministic(q) for q in eval_prompts)
+
+
+def evaluate_prompts_deterministic(
+    *,
+    node_title: str,
+    eval_prompts: list[dict[str, Any]],
+    answers_by_prompt: dict[str, str],
+) -> dict[str, Any]:
+    """Evalua determinísticamente prompts interactivos de idioma y/o math_verifier sin invocar LLM."""
+    lang_prompts = [
+        q
+        for q in eval_prompts
+        if str(q.get("challenge_type") or "").strip().lower() in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES
+    ]
+    math_prompts = [q for q in eval_prompts if q not in lang_prompts]
+
+    if lang_prompts and not math_prompts:
+        res = evaluate_language_fallback_deterministic(
+            node_title=node_title,
+            eval_prompts=eval_prompts,
+            answers_by_prompt=answers_by_prompt,
+        )
+        return {**res, "provider": "deterministic", "model": "deterministic-verifier"}
+
+    if math_prompts and not lang_prompts:
+        res = evaluate_math_fallback_deterministic(
+            node_title=node_title,
+            eval_prompts=eval_prompts,
+            answers_by_prompt=answers_by_prompt,
+        )
+        return {**res, "provider": "deterministic", "model": "deterministic-verifier"}
+
+    lang_res = evaluate_language_fallback_deterministic(
+        node_title=node_title,
+        eval_prompts=lang_prompts,
+        answers_by_prompt=answers_by_prompt,
+    )
+    math_res = evaluate_math_fallback_deterministic(
+        node_title=node_title,
+        eval_prompts=math_prompts,
+        answers_by_prompt=answers_by_prompt,
+    )
+    covered_points = [*lang_res["covered_points"], *math_res["covered_points"]]
+    imprecisions = [*lang_res["imprecisions"], *math_res["imprecisions"]]
+    reviews_by_id = {
+        str(r["prompt_id"]): r
+        for r in [*lang_res["prompt_reviews"], *math_res["prompt_reviews"]]
+    }
+    ordered_reviews = [
+        reviews_by_id[str(q.get("id"))]
+        for q in eval_prompts
+        if str(q.get("id")) in reviews_by_id
+    ]
+    total_n = len(lang_prompts) + len(math_prompts)
+    weighted_score = (
+        (float(lang_res["score"]) * len(lang_prompts) + float(math_res["score"]) * len(math_prompts))
+        / total_n
+        if total_n > 0
+        else 1.0
+    )
+    score = round(max(1.0, min(10.0, weighted_score)), 1)
+    re_explanation: str | None = None
+    if score < 7.0:
+        re_explanation = (
+            "Repasemos los puntos clave antes de reintentar: " + " ".join(imprecisions[:3])
+            if imprecisions
+            else f"Repasa la explicacion de {node_title} y vuelve a intentarlo."
+        )
+    prompt_reviews, routing_suggestion = build_prompt_reviews_and_routing(
+        node_title=node_title,
+        eval_prompts=eval_prompts,
+        answers_by_prompt=answers_by_prompt,
+        covered_points=covered_points,
+        score=score,
+        imprecisions=imprecisions,
+        raw_prompt_reviews=ordered_reviews,
+        raw_routing_suggestion=None,
+    )
+    return {
+        "score": score,
+        "covered_points": covered_points,
+        "imprecisions": imprecisions,
+        "re_explanation": re_explanation,
+        "prompt_reviews": prompt_reviews,
+        "routing_suggestion": routing_suggestion,
+        "provider": "deterministic",
+        "model": "deterministic-verifier",
     }
 
 

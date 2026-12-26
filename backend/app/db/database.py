@@ -556,6 +556,91 @@ def _migrate_sqlite_local_chunks_fts(conn: DbConnection) -> None:
         )
 
 
+def _migrate_sqlite_usage_events(conn: DbConnection) -> None:
+    if not _table_exists(conn, "usage_events"):
+        return
+    cols = _table_columns(conn, "usage_events")
+    additions: tuple[tuple[str, str], ...] = (
+        ("user_id", "TEXT NOT NULL DEFAULT 'local'"),
+        ("plan", "TEXT NOT NULL DEFAULT 'free'"),
+        ("action", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("course_id", "TEXT"),
+        ("node_id", "TEXT"),
+        ("provider", "TEXT NOT NULL DEFAULT 'none'"),
+        ("model", "TEXT NOT NULL DEFAULT ''"),
+        ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("cost_microusd", "INTEGER NOT NULL DEFAULT 0"),
+        ("quota_units", "INTEGER NOT NULL DEFAULT 0"),
+        ("cache_hit", "INTEGER NOT NULL DEFAULT 0"),
+        ("degraded", "INTEGER NOT NULL DEFAULT 0"),
+        ("usage_date", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for col_name, col_def in additions:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE usage_events ADD COLUMN {col_name} {col_def};")
+    if "quota_units" not in cols and "units" in cols:
+        conn.execute("UPDATE usage_events SET quota_units = COALESCE(units, 0);")
+    if "usage_date" not in cols:
+        conn.execute(
+            """
+            UPDATE usage_events
+            SET usage_date = substr(COALESCE(NULLIF(created_at, ''), CURRENT_TIMESTAMP), 1, 10)
+            WHERE usage_date = '';
+            """
+        )
+
+
+def _migrate_sqlite_weekly_quota(conn: DbConnection) -> None:
+    if not _table_exists(conn, "weekly_quota"):
+        return
+    cols = _table_columns(conn, "weekly_quota")
+    if "units_used" not in cols:
+        conn.execute("ALTER TABLE weekly_quota ADD COLUMN units_used INTEGER NOT NULL DEFAULT 0;")
+    if "units_limit" not in cols:
+        conn.execute("ALTER TABLE weekly_quota ADD COLUMN units_limit INTEGER NOT NULL DEFAULT 100;")
+    if "microusd_used" not in cols:
+        conn.execute("ALTER TABLE weekly_quota ADD COLUMN microusd_used INTEGER NOT NULL DEFAULT 0;")
+    if "microusd_cap" not in cols:
+        conn.execute("ALTER TABLE weekly_quota ADD COLUMN microusd_cap INTEGER NOT NULL DEFAULT 100000;")
+    if "updated_at" not in cols:
+        conn.execute("ALTER TABLE weekly_quota ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';")
+        conn.execute(
+            "UPDATE weekly_quota SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = '';"
+        )
+
+
+def _migrate_postgres_quota_tables(conn: DbConnection) -> None:
+    """Asegura columnas e indices de usage_events y weekly_quota de forma idempotente en PostgreSQL."""
+    conn.execute(
+        """
+        ALTER TABLE usage_events
+            ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'free',
+            ADD COLUMN IF NOT EXISTS course_id TEXT,
+            ADD COLUMN IF NOT EXISTS node_id TEXT,
+            ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'none',
+            ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS input_tokens INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS output_tokens INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS cost_microusd BIGINT NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS quota_units INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS cache_hit INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS degraded INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS usage_date TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD');
+        """
+    )
+    conn.execute(
+        """
+        ALTER TABLE weekly_quota
+            ADD COLUMN IF NOT EXISTS units_used INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS units_limit INTEGER NOT NULL DEFAULT 100,
+            ADD COLUMN IF NOT EXISTS microusd_used BIGINT NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS microusd_cap BIGINT NOT NULL DEFAULT 100000,
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+
+
 def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
     """Migra de forma no destructiva e idempotente cualquier tabla SQLite legacy al esquema multiusuario."""
     conn.commit()
@@ -572,6 +657,8 @@ def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
         _migrate_sqlite_node_storyboards(conn)
         _migrate_sqlite_node_cinema_reels(conn)
         _migrate_sqlite_local_chunks_fts(conn)
+        _migrate_sqlite_usage_events(conn)
+        _migrate_sqlite_weekly_quota(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -602,6 +689,7 @@ def init_db() -> None:
     try:
         if conn.dialect == "postgres":
             conn.executescript(SCHEMA_POSTGRES_PATH.read_text(encoding="utf-8"))
+            _migrate_postgres_quota_tables(conn)
             conn.commit()
             return
 

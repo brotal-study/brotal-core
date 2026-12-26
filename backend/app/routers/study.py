@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import wave
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -13,6 +15,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.cloud.auth import CurrentUserDep
+from app.cloud.quota import QuotaGuardDep, QuotaReservation
+from app.config import get_cloud_max_stt_bytes, get_cloud_max_stt_seconds
 from app.db.adapter import DbConnection, DbRowLike
 from app.db.database import _connect, ensure_user_profile, get_conn
 from app.schemas.pack import EvalPrompt, PackNode
@@ -49,11 +53,13 @@ from app.services.ai_router import (
     evaluate_day_check_with_ai,
     evaluate_language_fallback_deterministic,
     evaluate_math_fallback_deterministic,
+    evaluate_prompts_deterministic,
     evaluate_with_ai,
     generate_cinema_reel_with_ai,
     generate_code_storyboard_with_ai,
     generate_day_check_with_ai,
     generate_exam_route_with_ai,
+    is_evaluation_deterministic,
     regenerate_questions_with_ai,
     regenerate_story_with_ai,
     run_language_practice_chat_with_ai,
@@ -259,6 +265,7 @@ def post_evaluate_node(
     req: EvaluateRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> EvaluateResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -297,75 +304,100 @@ def post_evaluate_node(
     eval_story_context = _build_evaluation_story_context(
         conn, real_course_id, node_row, user_id=current_user.id
     )
+    used_deterministic_bypass = False
 
-    # Si no se inyectaron covered_points ni score explicito, intentamos evaluar con ai_router
+    # Si no se inyectaron covered_points ni score explicito, evaluar con bypass determinista (Cloud) o ai_router
     if req.covered_points is None and req.score is None:
-        try:
-            ai_res = evaluate_with_ai(
+        if quota_guard.enabled and is_evaluation_deterministic(eval_prompts):
+            det_res = evaluate_prompts_deterministic(
                 node_title=node_row["title"],
-                story_script=eval_story_context,
                 eval_prompts=eval_prompts,
                 answers_by_prompt=answers_by_prompt,
-                preferred_provider=ai_provider,
-                engine_type=course_row["engine_type"] or "concept_tree",
             )
-            raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, ai_res["covered_points"])
-            computed_score = float(ai_res["score"])
-            imprecisions = list(ai_res.get("imprecisions") or [])
-            re_explanation = ai_res.get("re_explanation")
-            evaluated_by = str(ai_res.get("provider") or "ai")
-            prompt_reviews_raw = list(ai_res.get("prompt_reviews") or [])
-            routing_suggestion = ai_res.get("routing_suggestion")
-        except (AiProviderError, ValueError, KeyError):
-            is_lang_fallback = (course_row["engine_type"] or "") == "language_studio" or any(
-                str(q.get("challenge_type") or "").strip().lower() in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES
-                for q in eval_prompts
-            )
-            is_math_fallback = not is_lang_fallback and (
-                (course_row["engine_type"] or "") == "math_lab"
-                or any(
-                    str(q.get("challenge_type") or "").strip().lower() in MATH_CHALLENGE_TYPES
-                    for q in eval_prompts
-                )
-            )
-            if is_lang_fallback:
-                fb_res = evaluate_language_fallback_deterministic(
-                    node_title=node_row["title"],
-                    eval_prompts=eval_prompts,
-                    answers_by_prompt=answers_by_prompt,
-                )
-                raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, fb_res["covered_points"])
-                computed_score = float(fb_res["score"])
-                imprecisions = list(fb_res.get("imprecisions") or [])
-                re_explanation = fb_res.get("re_explanation")
-                evaluated_by = "local_fallback"
-                prompt_reviews_raw = list(fb_res.get("prompt_reviews") or [])
-                routing_suggestion = fb_res.get("routing_suggestion")
-            elif is_math_fallback:
-                fb_res = evaluate_math_fallback_deterministic(
-                    node_title=node_row["title"],
-                    eval_prompts=eval_prompts,
-                    answers_by_prompt=answers_by_prompt,
-                )
-                raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, fb_res["covered_points"])
-                computed_score = float(fb_res["score"])
-                imprecisions = list(fb_res.get("imprecisions") or [])
-                re_explanation = fb_res.get("re_explanation")
-                evaluated_by = "local_fallback"
-                prompt_reviews_raw = list(fb_res.get("prompt_reviews") or [])
-                routing_suggestion = fb_res.get("routing_suggestion")
-            else:
-                raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, None)
-                computed_score = score_from_feedback(raw_feedback)
-                evaluated_by = "local_fallback"
-                if computed_score < PASS_SCORE:
-                    missed_pts = [f["point"] for f in raw_feedback if not f["covered"]]
-                    if missed_pts:
-                        re_explanation = (
-                            "Repasemos lo que falto en tu respuesta: "
-                            + "; ademas, ".join(missed_pts[:3])
-                            + "."
+            raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, det_res["covered_points"])
+            computed_score = float(det_res["score"])
+            imprecisions = list(det_res.get("imprecisions") or [])
+            re_explanation = det_res.get("re_explanation")
+            evaluated_by = "deterministic"
+            prompt_reviews_raw = list(det_res.get("prompt_reviews") or [])
+            routing_suggestion = det_res.get("routing_suggestion")
+            used_deterministic_bypass = True
+        else:
+            # Liberar cualquier transaccion implicita (ensure_user_profile / cooldown_mode) antes de reservar cuota
+            conn.commit()
+            with quota_guard.consume(
+                user=current_user,
+                action="evaluate_llm",
+                course_id=real_course_id,
+                node_id=node_id,
+            ) as reservation:
+                try:
+                    ai_res = evaluate_with_ai(
+                        node_title=node_row["title"],
+                        story_script=eval_story_context,
+                        eval_prompts=eval_prompts,
+                        answers_by_prompt=answers_by_prompt,
+                        preferred_provider=ai_provider,
+                        engine_type=course_row["engine_type"] or "concept_tree",
+                    )
+                    raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, ai_res["covered_points"])
+                    computed_score = float(ai_res["score"])
+                    imprecisions = list(ai_res.get("imprecisions") or [])
+                    re_explanation = ai_res.get("re_explanation")
+                    evaluated_by = str(ai_res.get("provider") or "ai")
+                    prompt_reviews_raw = list(ai_res.get("prompt_reviews") or [])
+                    routing_suggestion = ai_res.get("routing_suggestion")
+                    reservation.note_provider(evaluated_by, str(ai_res.get("model") or ""))
+                except (AiProviderError, ValueError, KeyError):
+                    is_lang_fallback = (course_row["engine_type"] or "") == "language_studio" or any(
+                        str(q.get("challenge_type") or "").strip().lower() in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES
+                        for q in eval_prompts
+                    )
+                    is_math_fallback = not is_lang_fallback and (
+                        (course_row["engine_type"] or "") == "math_lab"
+                        or any(
+                            str(q.get("challenge_type") or "").strip().lower() in MATH_CHALLENGE_TYPES
+                            for q in eval_prompts
                         )
+                    )
+                    if is_lang_fallback:
+                        fb_res = evaluate_language_fallback_deterministic(
+                            node_title=node_row["title"],
+                            eval_prompts=eval_prompts,
+                            answers_by_prompt=answers_by_prompt,
+                        )
+                        raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, fb_res["covered_points"])
+                        computed_score = float(fb_res["score"])
+                        imprecisions = list(fb_res.get("imprecisions") or [])
+                        re_explanation = fb_res.get("re_explanation")
+                        evaluated_by = "local_fallback"
+                        prompt_reviews_raw = list(fb_res.get("prompt_reviews") or [])
+                        routing_suggestion = fb_res.get("routing_suggestion")
+                    elif is_math_fallback:
+                        fb_res = evaluate_math_fallback_deterministic(
+                            node_title=node_row["title"],
+                            eval_prompts=eval_prompts,
+                            answers_by_prompt=answers_by_prompt,
+                        )
+                        raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, fb_res["covered_points"])
+                        computed_score = float(fb_res["score"])
+                        imprecisions = list(fb_res.get("imprecisions") or [])
+                        re_explanation = fb_res.get("re_explanation")
+                        evaluated_by = "local_fallback"
+                        prompt_reviews_raw = list(fb_res.get("prompt_reviews") or [])
+                        routing_suggestion = fb_res.get("routing_suggestion")
+                    else:
+                        raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, None)
+                        computed_score = score_from_feedback(raw_feedback)
+                        evaluated_by = "local_fallback"
+                        if computed_score < PASS_SCORE:
+                            missed_pts = [f["point"] for f in raw_feedback if not f["covered"]]
+                            if missed_pts:
+                                re_explanation = (
+                                    "Repasemos lo que falto en tu respuesta: "
+                                    + "; ademas, ".join(missed_pts[:3])
+                                    + "."
+                                )
     else:
         raw_feedback = evaluate_rubric(eval_prompts, answers_by_prompt, req.covered_points)
         if req.score is not None:
@@ -489,7 +521,11 @@ def post_evaluate_node(
         and result.mastery_level > current_mastery
         and result.mastery_level in (1, 2)
     )
-    if leveled_up or result.demoted:
+    skip_cloud_auto_upgrade = quota_guard.enabled and (
+        used_deterministic_bypass or req.covered_points is not None or req.score is not None
+    )
+    conn.commit()
+    if (leveled_up or result.demoted) and not skip_cloud_auto_upgrade:
         try:
             q_style_row = conn.execute(
                 "SELECT question_style FROM user_profile WHERE user_id = ?;",
@@ -500,32 +536,41 @@ def post_evaluate_node(
                 if (q_style_row and "question_style" in set(q_style_row.keys()) and q_style_row["question_style"])
                 else "direct"
             )
-            upgraded_raw, _q_prov = regenerate_questions_with_ai(
-                course_title=course_row["title"],
-                world_metaphor=_extract_world_metaphor(course_row),
-                node_title=node_row["title"],
-                node_summary=node_row["summary"] or "",
-                story_script=eval_story_context,
-                eval_prompts=eval_prompts,
-                preferred_provider=ai_provider,
-                question_style=question_style,
-                engine_type=course_row["engine_type"] or "concept_tree",
-                branch=node_row["branch"] or "theory",
-                difficulty_level=result.mastery_level,
-            )
-            validated_upgraded = [EvalPrompt.model_validate(p) for p in upgraded_raw]
-            if validated_upgraded:
-                conn.execute(
-                    "UPDATE course_nodes SET eval_prompts_json = ? WHERE user_id = ? AND course_id = ? AND id = ?;",
-                    (
-                        json.dumps([p.model_dump() for p in validated_upgraded], ensure_ascii=False),
-                        current_user.id,
-                        real_course_id,
-                        node_id,
-                    ),
-                )
-                questions_upgraded = True
-                updated_eval_prompts = validated_upgraded
+            upgraded_raw: list[dict[str, Any]] | None = None
+            with quota_guard.track_zero_unit_llm(
+                user=current_user,
+                action="auto_upgrade_questions",
+                course_id=real_course_id,
+                node_id=node_id,
+            ) as allow_auto_upgrade:
+                if allow_auto_upgrade:
+                    upgraded_raw, _q_prov = regenerate_questions_with_ai(
+                        course_title=course_row["title"],
+                        world_metaphor=_extract_world_metaphor(course_row),
+                        node_title=node_row["title"],
+                        node_summary=node_row["summary"] or "",
+                        story_script=eval_story_context,
+                        eval_prompts=eval_prompts,
+                        preferred_provider=ai_provider,
+                        question_style=question_style,
+                        engine_type=course_row["engine_type"] or "concept_tree",
+                        branch=node_row["branch"] or "theory",
+                        difficulty_level=result.mastery_level,
+                    )
+            if upgraded_raw:
+                validated_upgraded = [EvalPrompt.model_validate(p) for p in upgraded_raw]
+                if validated_upgraded:
+                    conn.execute(
+                        "UPDATE course_nodes SET eval_prompts_json = ? WHERE user_id = ? AND course_id = ? AND id = ?;",
+                        (
+                            json.dumps([p.model_dump() for p in validated_upgraded], ensure_ascii=False),
+                            current_user.id,
+                            real_course_id,
+                            node_id,
+                        ),
+                    )
+                    questions_upgraded = True
+                    updated_eval_prompts = validated_upgraded
         except Exception:  # noqa: BLE001 - conservar preguntas existentes si falla la IA
             questions_upgraded = False
             updated_eval_prompts = None
@@ -567,6 +612,7 @@ def post_regenerate_story(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> RegenerateStoryResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -596,18 +642,26 @@ def post_regenerate_story(
     world_metaphor = _extract_world_metaphor(course_row)
 
     old_story = node_row["story_script"] or ""
-    new_story, provider = regenerate_story_with_ai(
-        course_title=course_row["title"],
-        world_metaphor=world_metaphor,
-        node_title=node_row["title"],
-        node_summary=node_row["summary"] or "",
-        current_story=old_story,
-        eval_prompts=eval_prompts,
-        preferred_provider=ai_provider,
-        explanation_style=explanation_style,
-        engine_type=course_row["engine_type"] or "concept_tree",
-        branch=node_row["branch"] or "theory",
-    )
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="regenerate_story",
+        course_id=real_course_id,
+        node_id=node_id,
+    ) as reservation:
+        new_story, provider = regenerate_story_with_ai(
+            course_title=course_row["title"],
+            world_metaphor=world_metaphor,
+            node_title=node_row["title"],
+            node_summary=node_row["summary"] or "",
+            current_story=old_story,
+            eval_prompts=eval_prompts,
+            preferred_provider=ai_provider,
+            explanation_style=explanation_style,
+            engine_type=course_row["engine_type"] or "concept_tree",
+            branch=node_row["branch"] or "theory",
+        )
+        reservation.note_provider(provider)
 
     if current_user.id == "local":
         clear_node_tts_cache(real_course_id, old_story)
@@ -631,6 +685,7 @@ def post_regenerate_questions(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> RegenerateQuestionsResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -663,22 +718,31 @@ def post_regenerate_questions(
         (current_user.id, real_course_id, node_id),
     ).fetchone()
     current_mastery = int(prog_row["mastery_level"]) if prog_row is not None else 0
-
-    new_prompts_raw, provider = regenerate_questions_with_ai(
-        course_title=course_row["title"],
-        world_metaphor=world_metaphor,
-        node_title=node_row["title"],
-        node_summary=node_row["summary"] or "",
-        story_script=_build_evaluation_story_context(
-            conn, real_course_id, node_row, user_id=current_user.id
-        ),
-        eval_prompts=eval_prompts,
-        preferred_provider=ai_provider,
-        question_style=question_style,
-        engine_type=course_row["engine_type"] or "concept_tree",
-        branch=node_row["branch"] or "theory",
-        difficulty_level=current_mastery,
+    eval_story_context = _build_evaluation_story_context(
+        conn, real_course_id, node_row, user_id=current_user.id
     )
+    conn.commit()
+
+    with quota_guard.consume(
+        user=current_user,
+        action="regenerate_questions",
+        course_id=real_course_id,
+        node_id=node_id,
+    ) as reservation:
+        new_prompts_raw, provider = regenerate_questions_with_ai(
+            course_title=course_row["title"],
+            world_metaphor=world_metaphor,
+            node_title=node_row["title"],
+            node_summary=node_row["summary"] or "",
+            story_script=eval_story_context,
+            eval_prompts=eval_prompts,
+            preferred_provider=ai_provider,
+            question_style=question_style,
+            engine_type=course_row["engine_type"] or "concept_tree",
+            branch=node_row["branch"] or "theory",
+            difficulty_level=current_mastery,
+        )
+        reservation.note_provider(provider)
     validated_prompts = [EvalPrompt.model_validate(p) for p in new_prompts_raw]
 
     conn.execute(
@@ -829,6 +893,7 @@ def post_node_storyboard(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     force: bool = False,
 ) -> NodeStoryboardResponse:
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
@@ -838,14 +903,23 @@ def post_node_storyboard(
         if cached is not None:
             return cached
 
-    data, provider = generate_code_storyboard_with_ai(
-        course_title=course_row["title"],
-        node_title=node_row["title"],
-        node_summary=node_row["summary"] or "",
-        story_script=node_row["story_script"] or "",
-        engine_type=course_row["engine_type"] or "code_lab",
-        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
-    )
+    preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="storyboard",
+        course_id=real_course_id,
+        node_id=node_id,
+    ) as reservation:
+        data, provider = generate_code_storyboard_with_ai(
+            course_title=course_row["title"],
+            node_title=node_row["title"],
+            node_summary=node_row["summary"] or "",
+            story_script=node_row["story_script"] or "",
+            engine_type=course_row["engine_type"] or "code_lab",
+            preferred_provider=preferred_provider,
+        )
+        reservation.note_provider(provider)
     return _build_and_persist_storyboard(
         conn,
         user_id=current_user.id,
@@ -866,9 +940,10 @@ def stream_node_storyboard(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     force: bool = False,
 ) -> StreamingResponse:
-    # Validacion y lectura sincronas: 404 limpio antes de abrir el stream.
+    # Validacion y lectura sincronas: 404/429 limpio antes de abrir el stream.
     user_id = current_user.id
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
@@ -881,9 +956,19 @@ def stream_node_storyboard(
         "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
     cached = None if force else _read_cached_storyboard(conn, real_course_id, node_id, user_id=user_id)
-    # Libera cualquier transaccion implicita (ensure_user_profile) antes de que
-    # el generador escriba con su propia conexion; si no, SQLite responde "database is locked".
+    # Libera cualquier transaccion implicita (ensure_user_profile) antes de reservar cuota o abrir el stream.
     conn.commit()
+    reservation: QuotaReservation | None = (
+        None
+        if cached is not None
+        else quota_guard.reserve(
+            user=current_user,
+            action="storyboard",
+            course_id=real_course_id,
+            node_id=node_id,
+        )
+    )
+
     def event_generator() -> Iterator[str]:
         try:
             yield _sse({"stage": "analyzing", "pct": 18, "label": "Analizando explicación y eligiendo visualización..."})
@@ -893,7 +978,11 @@ def stream_node_storyboard(
                 return
 
             yield _sse({"stage": "generating", "pct": 52, "label": "Construyendo pasos y estado en memoria..."})
-            data, provider = generate_code_storyboard_with_ai(**gen_kwargs)
+            assert reservation is not None
+            with reservation.activate():
+                data, provider = generate_code_storyboard_with_ai(**gen_kwargs)
+                reservation.note_provider(provider)
+            reservation.finalize()
             yield _sse({"stage": "validating", "pct": 86, "label": "Validando traza y checkpoints..."})
             # Conexion dedicada: la inyectada por Depends puede cerrarse antes de terminar el stream.
             write_conn = _connect()
@@ -911,6 +1000,9 @@ def stream_node_storyboard(
             yield _sse({"stage": "done", "pct": 100, "label": "Animación lista", "storyboard": response.model_dump()})
         except Exception as exc:  # noqa: BLE001 - el stream debe cerrar con un evento de error limpio
             yield _sse({"stage": "error", "pct": 0, "label": "No se pudo generar la animación", "detail": str(exc)})
+        finally:
+            if reservation is not None:
+                reservation.finalize()
 
     return StreamingResponse(
         event_generator(),
@@ -1057,6 +1149,7 @@ async def post_node_cinema_reel(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     force: bool = False,
 ) -> NodeCinemaReelResponse:
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
@@ -1085,15 +1178,23 @@ async def post_node_cinema_reel(
             return cached.model_copy(update={"acts": updated_acts})
 
     preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
-    data, provider = await asyncio.to_thread(
-        generate_cinema_reel_with_ai,
-        course_title=course_row["title"],
-        engine_type=course_row["engine_type"] or "concept_tree",
-        node_title=node_row["title"],
-        node_summary=node_row["summary"] or "",
-        story_script=node_row["story_script"] or "",
-        preferred_provider=preferred_provider,
-    )
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="cinema_reel",
+        course_id=real_course_id,
+        node_id=node_id,
+    ) as reservation:
+        data, provider = await asyncio.to_thread(
+            generate_cinema_reel_with_ai,
+            course_title=course_row["title"],
+            engine_type=course_row["engine_type"] or "concept_tree",
+            node_title=node_row["title"],
+            node_summary=node_row["summary"] or "",
+            story_script=node_row["story_script"] or "",
+            preferred_provider=preferred_provider,
+        )
+        reservation.note_provider(provider)
     raw_acts = data.get("acts") if isinstance(data.get("acts"), list) else []
     audio_paths = await synthesize_cinema_act_audios(
         real_course_id,
@@ -1116,9 +1217,10 @@ async def stream_node_cinema_reel(
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     force: bool = False,
 ) -> StreamingResponse:
-    # Validacion y lectura sincronas: 404 limpio antes de abrir el stream.
+    # Validacion y lectura sincronas: 404/429 limpio antes de abrir el stream.
     user_id = current_user.id
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
@@ -1131,8 +1233,18 @@ async def stream_node_cinema_reel(
         "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
     cached = None if force else _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=user_id)
-    # Libera cualquier transaccion implicita antes de abrir la conexion dedicada del stream.
+    # Libera cualquier transaccion implicita antes de reservar cuota o abrir el stream.
     conn.commit()
+    reservation: QuotaReservation | None = (
+        None
+        if cached is not None
+        else quota_guard.reserve(
+            user=current_user,
+            action="cinema_reel",
+            course_id=real_course_id,
+            node_id=node_id,
+        )
+    )
 
     async def event_generator() -> AsyncIterator[str]:
         try:
@@ -1187,7 +1299,11 @@ async def stream_node_cinema_reel(
                     "label": "Escribiendo guion narrativo y escenas visuales...",
                 }
             )
-            data, provider = await asyncio.to_thread(generate_cinema_reel_with_ai, **gen_kwargs)
+            assert reservation is not None
+            with reservation.activate():
+                data, provider = await asyncio.to_thread(generate_cinema_reel_with_ai, **gen_kwargs)
+                reservation.note_provider(provider)
+            reservation.finalize()
             yield _sse(
                 {
                     "stage": "synthesizing_audio",
@@ -1230,6 +1346,9 @@ async def stream_node_cinema_reel(
                     "detail": str(exc),
                 }
             )
+        finally:
+            if reservation is not None:
+                reservation.finalize()
 
     return StreamingResponse(
         event_generator(),
@@ -1313,12 +1432,27 @@ _MIN_STT_BYTES = 400
 _MAX_STT_BYTES = 10 * 1024 * 1024
 
 
+def _extract_wav_duration_seconds(audio_bytes: bytes) -> float | None:
+    """Extrae la duracion real en segundos si el archivo es un WAV valido; None si no aplica."""
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0:
+                return frames / float(rate)
+    except (wave.Error, EOFError, OSError, ValueError):
+        return None
+    return None
+
+
 @router.post("/study/stt")
 async def post_study_stt(
-    _current_user: CurrentUserDep,
+    current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     file: Annotated[UploadFile, File(...)],
     language: Annotated[str, Form()] = "en",
     prompt_hint: Annotated[str, Form()] = "",
+    duration_seconds: Annotated[float | None, Form()] = None,
 ) -> dict[str, str]:
     filename = Path(file.filename or "speech.webm").name or "speech.webm"
     ext = Path(filename).suffix.lower()
@@ -1334,22 +1468,48 @@ async def post_study_stt(
             status_code=400,
             detail="El audio grabado es demasiado corto o está vacío (mínimo 401 bytes).",
         )
-    if len(audio_bytes) > _MAX_STT_BYTES:
+    max_stt_bytes = get_cloud_max_stt_bytes() if quota_guard.enabled else _MAX_STT_BYTES
+    if len(audio_bytes) > max_stt_bytes:
+        if quota_guard.enabled:
+            max_mb = max_stt_bytes / (1024 * 1024)
+            max_sec = get_cloud_max_stt_seconds()
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"El audio supera el límite máximo permitido en Cloud "
+                    f"({max_mb:.1f} MB / {max_sec} s)."
+                ),
+            )
         raise HTTPException(
             status_code=413,
             detail="El audio supera el límite máximo permitido de 10 MB.",
         )
 
-    try:
-        transcript = await asyncio.to_thread(
-            transcribe_audio_with_groq,
-            audio_bytes,
-            filename=filename,
-            language=language,
-            prompt_hint=prompt_hint,
-        )
-    except AiProviderError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if quota_guard.enabled:
+        max_sec = get_cloud_max_stt_seconds()
+        measured_sec = _extract_wav_duration_seconds(audio_bytes) if ext == ".wav" else None
+        effective_sec = measured_sec if measured_sec is not None else duration_seconds
+        if effective_sec is not None and effective_sec > max_sec:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"La duración del audio ({effective_sec:.1f} s) supera el límite máximo "
+                    f"permitido en Cloud ({max_sec} s)."
+                ),
+            )
+
+    with quota_guard.consume(user=current_user, action="stt") as reservation:
+        try:
+            transcript = await asyncio.to_thread(
+                transcribe_audio_with_groq,
+                audio_bytes,
+                filename=filename,
+                language=language,
+                prompt_hint=prompt_hint,
+            )
+        except AiProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        reservation.note_provider("groq-whisper")
 
     return {"text": transcript, "provider": "groq-whisper"}
 
@@ -1524,6 +1684,7 @@ def post_exam_route(
     req: ExamRouteRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> ExamRouteResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -1573,18 +1734,25 @@ def post_exam_route(
         (current_user.id,),
     ).fetchone()
     ai_provider = prof_row["ai_provider"] if prof_row else "auto"
+    conn.commit()
 
-    route_data, exam_dt, days_left, provider = generate_exam_route_with_ai(
-        course_title=course_row["title"],
-        engine_type=course_row["engine_type"] or "concept_tree",
-        nodes=nodes_payload,
-        exam_date=req.exam_date,
-        hours_per_day=req.hours_per_day,
-        goal=req.goal,
-        exam_topics=req.exam_topics,
-        preferred_provider=ai_provider,
-        extra_round=req.extra_round,
-    )
+    with quota_guard.consume(
+        user=current_user,
+        action="exam_route",
+        course_id=real_course_id,
+    ) as reservation:
+        route_data, exam_dt, days_left, provider = generate_exam_route_with_ai(
+            course_title=course_row["title"],
+            engine_type=course_row["engine_type"] or "concept_tree",
+            nodes=nodes_payload,
+            exam_date=req.exam_date,
+            hours_per_day=req.hours_per_day,
+            goal=req.goal,
+            exam_topics=req.exam_topics,
+            preferred_provider=ai_provider,
+            extra_round=req.extra_round,
+        )
+        reservation.note_provider(provider)
 
     now_iso = _format_iso(datetime.now(UTC)) or datetime.now(UTC).isoformat()
     exam_date_iso = exam_dt.isoformat()
@@ -1640,6 +1808,7 @@ def post_exam_route_day_check(
     req: DayCheckRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> DayCheckResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -1679,13 +1848,21 @@ def post_exam_route_day_check(
         for r in selected_rows
     ]
 
-    questions_raw, provider = generate_day_check_with_ai(
-        course_title=course_row["title"],
-        engine_type=course_row["engine_type"] or "concept_tree",
-        day_label=req.day_label,
-        nodes=nodes_payload,
-        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
-    )
+    preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="day_check",
+        course_id=real_course_id,
+    ) as reservation:
+        questions_raw, provider = generate_day_check_with_ai(
+            course_title=course_row["title"],
+            engine_type=course_row["engine_type"] or "concept_tree",
+            day_label=req.day_label,
+            nodes=nodes_payload,
+            preferred_provider=preferred_provider,
+        )
+        reservation.note_provider(provider)
 
     return DayCheckResponse(
         day_label=req.day_label,
@@ -1700,6 +1877,7 @@ def post_exam_route_day_check_evaluate(
     req: DayCheckEvalRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> DayCheckEvalResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -1722,16 +1900,24 @@ def post_exam_route_day_check_evaluate(
 
     answers_by_prompt = {str(a.prompt_id): str(a.text or "") for a in req.answers}
     questions_dicts = [q.model_dump() for q in req.questions]
+    preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
+    conn.commit()
 
-    eval_res = evaluate_day_check_with_ai(
-        course_title=course_row["title"],
-        engine_type=course_row["engine_type"] or "concept_tree",
-        day_label=req.day_label,
-        questions=questions_dicts,
-        answers_by_prompt=answers_by_prompt,
-        nodes_by_id=nodes_by_id,
-        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
-    )
+    with quota_guard.consume(
+        user=current_user,
+        action="day_check",
+        course_id=real_course_id,
+    ) as reservation:
+        eval_res = evaluate_day_check_with_ai(
+            course_title=course_row["title"],
+            engine_type=course_row["engine_type"] or "concept_tree",
+            day_label=req.day_label,
+            questions=questions_dicts,
+            answers_by_prompt=answers_by_prompt,
+            nodes_by_id=nodes_by_id,
+            preferred_provider=preferred_provider,
+        )
+        reservation.note_provider(str(eval_res.get("provider") or ""))
 
     return DayCheckEvalResponse(
         score=float(eval_res["score"]),
@@ -1750,22 +1936,32 @@ def post_language_practice_chat(
     req: LanguageChatRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> LanguageChatResponse:
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
-    result = run_language_practice_chat_with_ai(
-        course_title=course_row["title"],
-        node_title=node_row["title"],
-        node_summary=node_row["summary"] or "",
-        story_script=node_row["story_script"] or "",
-        message=req.message,
-        history=req.history,
-        missions=req.missions,
-        turn_index=req.turn_index,
-        start=req.start,
-        finish=req.finish,
-        preferred_provider=_profile_ai_provider(conn, user_id=current_user.id),
-        mode=req.mode,
-    )
+    preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="language_chat",
+        course_id=str(course_row["id"]),
+        node_id=node_id,
+    ) as reservation:
+        result = run_language_practice_chat_with_ai(
+            course_title=course_row["title"],
+            node_title=node_row["title"],
+            node_summary=node_row["summary"] or "",
+            story_script=node_row["story_script"] or "",
+            message=req.message,
+            history=req.history,
+            missions=req.missions,
+            turn_index=req.turn_index,
+            start=req.start,
+            finish=req.finish,
+            preferred_provider=preferred_provider,
+            mode=req.mode,
+        )
+        reservation.note_provider(str(result.get("provider") or ""))
     return LanguageChatResponse.model_validate(result)
 
 

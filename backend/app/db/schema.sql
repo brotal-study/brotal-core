@@ -171,3 +171,40 @@ CREATE TABLE IF NOT EXISTS node_cinema_reels (
   PRIMARY KEY (user_id, course_id, node_id),
   FOREIGN KEY (user_id, course_id, node_id) REFERENCES course_nodes(user_id, course_id, id) ON DELETE CASCADE
 );
+
+-- 12. Registro exacto de eventos de uso IA y cuotas para auditoria y circuit breaker (Fase 2)
+CREATE TABLE IF NOT EXISTS usage_events (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  plan              TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('local', 'free', 'plus')),
+  action            TEXT NOT NULL,
+  course_id         TEXT,
+  node_id           TEXT,
+  provider          TEXT NOT NULL DEFAULT 'none',
+  model             TEXT NOT NULL DEFAULT '',
+  input_tokens      INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+  output_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+  cost_microusd     INTEGER NOT NULL DEFAULT 0 CHECK (cost_microusd >= 0),
+  quota_units       INTEGER NOT NULL DEFAULT 0 CHECK (quota_units >= 0),
+  cache_hit         INTEGER NOT NULL DEFAULT 0 CHECK (cache_hit IN (0, 1)),
+  degraded          INTEGER NOT NULL DEFAULT 0 CHECK (degraded IN (0, 1)),
+  usage_date        TEXT NOT NULL DEFAULT CURRENT_DATE,
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_events_user_created ON usage_events (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_events_date_plan ON usage_events (usage_date, plan);
+
+-- 13. Cuota semanal por usuario con lazy reset cada lunes y reserva atomica (Fase 2)
+CREATE TABLE IF NOT EXISTS weekly_quota (
+  user_id           TEXT NOT NULL,
+  week_start_date   TEXT NOT NULL,
+  units_used        INTEGER NOT NULL DEFAULT 0 CHECK (units_used >= 0),
+  units_limit       INTEGER NOT NULL DEFAULT 100 CHECK (units_limit >= 0),
+  microusd_used     INTEGER NOT NULL DEFAULT 0 CHECK (microusd_used >= 0),
+  microusd_cap      INTEGER NOT NULL DEFAULT 100000 CHECK (microusd_cap >= 0),
+  updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, week_start_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_weekly_quota_week ON weekly_quota (week_start_date);
