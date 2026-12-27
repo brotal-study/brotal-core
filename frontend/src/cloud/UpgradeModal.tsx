@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertCircle,
   Check,
   Copy,
+  CreditCard,
   ExternalLink,
   GitBranch,
+  Loader2,
   Sparkles,
   X,
 } from 'lucide-react'
+import { ApiError, createBillingCheckout } from '../api/client'
 import { useAppStore } from '../store/useAppStore'
 import {
   GITHUB_REPO_URL,
@@ -24,9 +28,17 @@ export default function UpgradeModal() {
   const quota = useAppStore((s) => s.quota)
   const authUser = useAppStore((s) => s.authUser)
   const [copiedEmail, setCopiedEmail] = useState(false)
+  const [checkoutLoading, setCheckoutLoading] = useState(false)
+  const [checkoutError, setCheckoutError] = useState<string | null>(null)
+  const [checkoutUnavailable, setCheckoutUnavailable] = useState(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setCheckoutError(null)
+      setCheckoutUnavailable(false)
+      setCheckoutLoading(false)
+      return
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close()
     }
@@ -41,8 +53,10 @@ export default function UpgradeModal() {
   const isPlus = quota?.plan === 'plus'
   const expiryLabel = formatPlanExpiryDate(quota?.plan_expires_at)
   const resetDay = formatWeeklyResetDay(quota?.reset_at)
-  const hasCheckoutUrl = Boolean(PLUS_CHECKOUT_URL)
-  const hasDistinctExamPassUrl = Boolean(PLUS_EXAM_PASS_URL && PLUS_EXAM_PASS_URL !== PLUS_CHECKOUT_URL)
+  const hasStaticFallbackUrl = Boolean(PLUS_CHECKOUT_URL)
+  const hasDistinctExamPassUrl = Boolean(
+    PLUS_EXAM_PASS_URL && PLUS_EXAM_PASS_URL !== PLUS_CHECKOUT_URL,
+  )
 
   const handleCopyEmail = async () => {
     if (!authUser?.email) return
@@ -52,6 +66,36 @@ export default function UpgradeModal() {
       window.setTimeout(() => setCopiedEmail(false), 2000)
     } catch {
       // Ignorar si el portapapeles no esta disponible
+    }
+  }
+
+  const handleStartCheckout = async () => {
+    if (checkoutLoading) return
+    setCheckoutLoading(true)
+    setCheckoutError(null)
+    setCheckoutUnavailable(false)
+
+    try {
+      const session = await createBillingCheckout('pass_30d')
+      if (!session.checkout_url) {
+        throw new Error('No se recibió el enlace de pago de Mercado Pago.')
+      }
+      window.location.assign(session.checkout_url)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 503) {
+        if (hasStaticFallbackUrl) {
+          window.open(PLUS_CHECKOUT_URL, '_blank', 'noopener,noreferrer')
+        } else {
+          setCheckoutUnavailable(true)
+        }
+      } else {
+        const message =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'No pudimos iniciar el checkout. Intenta nuevamente en unos segundos.'
+        setCheckoutError(message)
+      }
+      setCheckoutLoading(false)
     }
   }
 
@@ -149,7 +193,7 @@ export default function UpgradeModal() {
                 <div>
                   <h3 className="text-sm font-semibold text-indigo-950 dark:text-indigo-100">Plan Plus</h3>
                   <p className="text-xs text-indigo-800/80 dark:text-indigo-300/85">
-                    Mensual o Pase Exámenes 30 días
+                    Pase 30 días (pago único sin renovación)
                   </p>
                 </div>
                 <div className="shrink-0 text-right">
@@ -184,49 +228,79 @@ export default function UpgradeModal() {
                 <li className="flex items-start gap-2">
                   <Check size={14} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
                   <span>
-                    <strong>Dos opciones flexibles:</strong> suscripción mensual o Pase Exámenes de
-                    30 días sin renovación automática
+                    <strong>Sin tarjeta obligatoria:</strong> paga con débito, CuentaRUT o crédito
+                    vía Mercado Pago; al vencer vuelve a Free sin perder datos
                   </span>
                 </li>
               </ul>
             </div>
 
             <div className="flex flex-col gap-2">
-              {isPlus ? (
+              {isPlus && (
                 <div className="rounded border border-indigo-300 bg-indigo-100/70 px-3 py-2 text-center text-xs font-semibold text-indigo-950 dark:border-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-100">
                   Plan Plus activo{expiryLabel ? ` · hasta ${expiryLabel}` : ''}
                 </div>
-              ) : hasCheckoutUrl ? (
-                <>
-                  <a
-                    href={PLUS_CHECKOUT_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400"
-                  >
-                    <span>Activar Plan Plus</span>
-                    <ExternalLink size={13} className="shrink-0" />
-                  </a>
-                  {hasDistinctExamPassUrl && (
-                    <a
-                      href={PLUS_EXAM_PASS_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-md border border-indigo-400 bg-white px-3 py-1.5 text-xs font-medium text-indigo-900 transition-colors hover:bg-indigo-50 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/60"
-                    >
-                      <span>Pase Exámenes 30 días (pago único)</span>
-                      <ExternalLink size={12} className="shrink-0" />
-                    </a>
+              )}
+
+              {!checkoutUnavailable && (
+                <button
+                  type="button"
+                  disabled={checkoutLoading}
+                  onClick={() => void handleStartCheckout()}
+                  className={
+                    isPlus
+                      ? 'inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-md border border-indigo-400 bg-white px-3 py-1.5 text-xs font-medium text-indigo-900 transition-colors hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/60'
+                      : 'inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-indigo-500 dark:hover:bg-indigo-400'
+                  }
+                >
+                  {checkoutLoading ? (
+                    <>
+                      <Loader2 size={14} className="shrink-0 animate-spin" />
+                      <span>Abriendo Mercado Pago...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard size={14} className="shrink-0" />
+                      <span>
+                        {isPlus
+                          ? 'Extender 30 días más (Mercado Pago)'
+                          : 'Activar Pase 30 días (Mercado Pago)'}
+                      </span>
+                    </>
                   )}
-                </>
-              ) : (
+                </button>
+              )}
+
+              {!isPlus && hasDistinctExamPassUrl && !checkoutUnavailable && (
+                <a
+                  href={PLUS_EXAM_PASS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-md border border-indigo-300 bg-white px-3 py-1.5 text-xs font-medium text-indigo-900 transition-colors hover:bg-indigo-50 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-950/60"
+                >
+                  <span>Enlace alternativo de pago</span>
+                  <ExternalLink size={12} className="shrink-0" />
+                </a>
+              )}
+
+              {checkoutError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] leading-relaxed text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
+                >
+                  <AlertCircle size={14} className="mt-0.5 shrink-0" />
+                  <span>{checkoutError}</span>
+                </div>
+              )}
+
+              {checkoutUnavailable && (
                 <div className="space-y-2 rounded border border-indigo-200 bg-white p-3 text-xs dark:border-indigo-800/80 dark:bg-slate-900">
                   <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Activación Plus disponible en beta
+                    Activación Plus manual en beta
                   </p>
                   <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                    Mientras habilitamos el checkout automático, puedes solicitar la activación
-                    mensual o el Pase Exámenes de 30 días con el correo de tu cuenta.
+                    El checkout automático aún no está habilitado en este servidor. Puedes
+                    solicitar la activación de tu Pase 30 días indicando el correo de tu cuenta.
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
                     <a

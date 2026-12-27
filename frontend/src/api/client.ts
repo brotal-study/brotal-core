@@ -291,3 +291,20 @@ export const getCapabilities = () =>
   api<Capabilities>('/api/v1/capabilities', { skipAuth: true })
 
 export const getQuota = () => api<QuotaStatus>('/api/v1/quota')
+
+export interface BillingCheckoutResponse {
+  provider: string
+  kind: string
+  checkout_url: string
+  sandbox_url?: string | null
+  external_reference: string
+  preference_id?: string | null
+  amount_clp: number
+  days_granted: number
+}
+
+export const createBillingCheckout = (kind: 'pass_30d' = 'pass_30d') =>
+  api<BillingCheckoutResponse>('/api/v1/billing/checkout', {
+    method: 'POST',
+    body: JSON.stringify({ kind }),
+  })
