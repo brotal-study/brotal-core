@@ -4,10 +4,13 @@ import {
   ArrowRight,
   CheckCircle2,
   Compass,
+  ExternalLink,
+  Heart,
   Info,
   ListChecks,
   MousePointerClick,
 } from 'lucide-react'
+import { SUPPORT_URL } from '../cloud/config'
 import CourseCard from '../components/curriculum/CourseCard'
 import CourseModal from '../components/curriculum/CourseModal'
 import { categoryColor, missingPrereqs, progress, statusOf } from '../lib/curriculum'
@@ -27,6 +30,7 @@ const FILTERS: { id: CourseFilter; label: string }[] = [
 export default function CurriculumPage() {
   const navigate = useNavigate()
   const {
+    capabilities,
     profile,
     career,
     packs,
@@ -42,6 +46,8 @@ export default function CurriculumPage() {
     loadCareer,
     systemVersion,
   } = useAppStore()
+  const isLocal = capabilities.mode === 'local'
+  const displayVersion = systemVersion?.current_version || capabilities.version
   const [filter, setFilter] = useState<CourseFilter>('all')
   const [openId, setOpenId] = useState<string | null>(null)
   const [quickApprove, setQuickApprove] = useState(false)
@@ -121,7 +127,7 @@ export default function CurriculumPage() {
         Alpha
       </span>
       <span>
-        {systemVersion?.current_version ? `v${systemVersion.current_version} · ` : ''}Modo activo: Malla Ing.
+        {displayVersion ? `v${displayVersion} · ` : ''}Modo activo: Malla Ing.
         Informática + tus propios apuntes; pronto podrás crear tus propias carreras y cursos.
       </span>
     </div>
@@ -335,6 +341,22 @@ export default function CurriculumPage() {
           pack={packs[open.code]}
           onClose={() => setOpenId(null)}
         />
+      )}
+
+      {isLocal && (
+        <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <span>Brotal Core · Software libre (AGPLv3) ejecutándose en modo local sin límites.</span>
+          <a
+            href={SUPPORT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 font-medium text-slate-600 underline hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+          >
+            <Heart size={12} className="shrink-0" />
+            <span>Apoya el desarrollo open-source de Brotal</span>
+            <ExternalLink size={11} className="shrink-0" />
+          </a>
+        </footer>
       )}
     </main>
   )

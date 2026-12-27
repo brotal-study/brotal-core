@@ -110,7 +110,9 @@ const BRANCH_FILTERS: { id: TreeBranchFilter; label: string }[] = [
 export default function CourseStudyPage() {
   const { courseId = '' } = useParams()
   const id = decodeURIComponent(courseId)
-  const { career, profile, manualCourses, loadCareer, setActiveCourse } = useAppStore()
+  const { capabilities, quota, career, profile, manualCourses, loadCareer, setActiveCourse } =
+    useAppStore()
+  const hasQuotaBar = Boolean(capabilities.quota_enabled && quota && !quota.unlimited_local)
   const {
     tree,
     status,
@@ -220,7 +222,13 @@ export default function CourseStudyPage() {
   }
 
   return (
-    <div className="flex min-h-[calc(100vh-53px)] w-full max-w-full flex-col overflow-x-hidden lg:h-[calc(100vh-53px)] lg:min-h-0">
+    <div
+      className={`flex w-full max-w-full flex-col overflow-x-hidden lg:min-h-0 ${
+        hasQuotaBar
+          ? 'min-h-[calc(100vh-86px)] lg:h-[calc(100vh-86px)]'
+          : 'min-h-[calc(100vh-53px)] lg:h-[calc(100vh-53px)]'
+      }`}
+    >
       {/* Barra del ramo */}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-slate-200 px-3 py-2 sm:px-4 dark:border-slate-800">
         <div className="flex min-w-0 flex-wrap items-center gap-3">

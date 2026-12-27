@@ -6,6 +6,7 @@ import UpdateModal from './UpdateModal'
 const DISMISS_STORAGE_KEY = 'brotal_dismissed_update_version'
 
 export default function UpdateBanner() {
+  const updaterEnabled = useAppStore((s) => s.capabilities.updater_enabled)
   const systemVersion = useAppStore((s) => s.systemVersion)
   const [modalOpen, setModalOpen] = useState(false)
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(() => {
@@ -16,7 +17,7 @@ export default function UpdateBanner() {
     }
   })
 
-  if (!systemVersion?.update_available || !systemVersion.latest_version) {
+  if (!updaterEnabled || !systemVersion?.update_available || !systemVersion.latest_version) {
     return null
   }
 
