@@ -12,7 +12,17 @@ from fastapi.staticfiles import StaticFiles
 from app.cloud.quota import QuotaExceededError, ServiceBudgetPausedError
 from app.config import CORS_ORIGINS, REPO_ROOT, get_app_version
 from app.db.database import close_db_pool, init_db
-from app.routers import chat, courses, profile, quota, registry, settings, study, system
+from app.routers import (
+    chat,
+    courses,
+    jobs,
+    profile,
+    quota,
+    registry,
+    settings,
+    study,
+    system,
+)
 
 
 @asynccontextmanager
@@ -60,6 +70,7 @@ def health() -> dict[str, str]:
 app.include_router(system.router, prefix="/api")
 app.include_router(system.capabilities_router, prefix="/api/v1")
 app.include_router(quota.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
 app.include_router(profile.router, prefix="/api/v1")
 app.include_router(settings.router, prefix="/api/v1")
 app.include_router(registry.router, prefix="/api/v1")

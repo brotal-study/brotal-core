@@ -892,6 +892,8 @@ class QuotaReservation:
         self._noted_model: str = ""
         self._force_refund: bool = False
         self._cache_hit: bool = False
+        self._cache_provider: str = "cache"
+        self._cache_model: str = ""
         self._finalized: bool = False
         self._token: contextvars.Token[QuotaExecutionContext | None] | None = None
 
@@ -907,9 +909,11 @@ class QuotaReservation:
         """Marca explicitamente que la reserva debe liberarse (no hubo consumo IA real)."""
         self._force_refund = True
 
-    def mark_cache_hit(self) -> None:
+    def mark_cache_hit(self, *, provider: str = "cache", model: str = "") -> None:
         """Marca un cache hit (0 unidades consumidas; libera la reserva si aplica)."""
         self._cache_hit = True
+        self._cache_provider = (provider or "cache").strip() or "cache"
+        self._cache_model = (model or "").strip()
         self._force_refund = True
 
     @contextmanager
@@ -961,8 +965,8 @@ class QuotaReservation:
                 user_id=self.user_id,
                 plan=self.plan,
                 action=self.action,
-                provider="cache",
-                model="",
+                provider=self._cache_provider,
+                model=self._cache_model,
                 quota_units=0,
                 cache_hit=True,
                 degraded=False,
@@ -1110,6 +1114,18 @@ class QuotaGuard(Protocol):
         node_id: str | None = None,
     ) -> AbstractContextManager[bool]: ...
 
+    def record_cache_hit(
+        self,
+        *,
+        user: CurrentUser,
+        action: str,
+        provider: str = "cache",
+        model: str = "",
+        course_id: str | None = None,
+        node_id: str | None = None,
+        conn: DbConnection | None = None,
+    ) -> None: ...
+
 
 class NoOpQuotaGuard:
     """Implementacion local (APP_MODE=local): cero cuotas, cero bloqueos, cero escrituras."""
@@ -1207,6 +1223,19 @@ class NoOpQuotaGuard:
         node_id: str | None = None,
     ) -> Iterator[bool]:
         yield True
+
+    def record_cache_hit(
+        self,
+        *,
+        user: CurrentUser,
+        action: str,
+        provider: str = "cache",
+        model: str = "",
+        course_id: str | None = None,
+        node_id: str | None = None,
+        conn: DbConnection | None = None,
+    ) -> None:
+        return
 
 
 class CloudQuotaGuard:
@@ -1395,6 +1424,38 @@ class CloudQuotaGuard:
         )
         with res:
             yield True
+
+    def record_cache_hit(
+        self,
+        *,
+        user: CurrentUser,
+        action: str,
+        provider: str = "cache",
+        model: str = "",
+        course_id: str | None = None,
+        node_id: str | None = None,
+        conn: DbConnection | None = None,
+    ) -> None:
+        """Registra un cache hit en usage_events con 0 unidades de cuota y 0 microUSD."""
+        now = utc_now()
+        effective_plan = resolve_effective_plan(user, now=now)
+        record_usage_event(
+            user_id=user.id,
+            plan=effective_plan,
+            action=action,
+            provider=(provider or "cache").strip() or "cache",
+            model=(model or "").strip(),
+            input_tokens=0,
+            output_tokens=0,
+            cost_microusd=0,
+            quota_units=0,
+            cache_hit=True,
+            degraded=False,
+            course_id=course_id,
+            node_id=node_id,
+            now=now,
+            conn=conn,
+        )
 
 
 def get_quota_guard() -> QuotaGuard:

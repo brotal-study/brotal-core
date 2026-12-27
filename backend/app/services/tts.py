@@ -11,10 +11,13 @@ import asyncio
 import hashlib
 import json
 import re
+import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from app.cloud.storage import MediaCache, compute_cloud_tts_hash, get_media_cache
 from app.config import tts_cache_dir
 from app.services.math_verifier import (
     normalize_latex_delimiters,
@@ -49,6 +52,75 @@ MAX_PHRASE_TTS_CHARS = 1200
 
 class TtsSynthesisError(RuntimeError):
     """Error al sintetizar audio con edge-tts."""
+
+
+@dataclass(frozen=True)
+class TtsAudioResult:
+    """Resultado de sintesis/cache de audio TTS independiente del backend (disco local o R2)."""
+
+    audio_bytes: bytes
+    storage_key: str
+    cache_hit: bool
+    backend: str
+    local_path: Path | None = None
+
+
+def _safe_course_segment(course_id: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in course_id) or "default"
+
+
+def _node_tts_keys(
+    course_id: str,
+    cleaned_text: str,
+    voice: str,
+    *,
+    shared_cloud: bool,
+) -> tuple[str, str]:
+    if shared_cloud:
+        digest = compute_cloud_tts_hash(voice, cleaned_text)
+        return f"tts/{digest}.mp3", f"tts/{digest}.timings.json"
+    safe_course = _safe_course_segment(course_id)
+    h = compute_tts_hash(cleaned_text, voice)
+    return f"{safe_course}/{h}.mp3", f"{safe_course}/{h}.timings.json"
+
+
+def _phrase_tts_key(
+    course_id: str,
+    spoken_text: str,
+    *,
+    lang: str,
+    accent: str,
+    norm_role: str,
+    primary_voice: str,
+    shared_cloud: bool,
+) -> str:
+    if shared_cloud:
+        digest = compute_cloud_tts_hash(primary_voice, spoken_text)
+        return f"tts/phrase_{digest}.mp3"
+    safe_course = _safe_course_segment(course_id)
+    digest = hashlib.sha256(
+        f"phrase::{lang}::{accent}::{norm_role}::{primary_voice}::{spoken_text}".encode()
+    ).hexdigest()[:32]
+    return f"{safe_course}/{digest}.mp3"
+
+
+def _cinema_act_key(
+    course_id: str,
+    cleaned_text: str,
+    primary_voice: str,
+    *,
+    shared_cloud: bool,
+) -> str:
+    if shared_cloud:
+        digest = compute_cloud_tts_hash(primary_voice, cleaned_text)
+        return f"tts/cinema_{digest}.mp3"
+    safe_course = _safe_course_segment(course_id)
+    digest = hashlib.sha256(f"cinema::{primary_voice}::{cleaned_text}".encode()).hexdigest()[:24]
+    return f"{safe_course}/cinema_{digest}.mp3"
+
+
+def _temp_synth_path(prefix: str = "brotal_tts") -> Path:
+    return Path(tempfile.gettempdir()) / f"{prefix}_{uuid.uuid4().hex}.tmp.mp3"
 
 
 def _strip_markdown_tables(text: str) -> str:
@@ -308,40 +380,69 @@ def _normalize_timings_payload(text: str, raw: Any) -> dict[str, list[dict[str, 
     return {"sentences": sentences, "words": words}
 
 
-async def synthesize_node_tts(
+async def synthesize_node_tts_media(
     *,
     course_id: str,
     text: str,
     voice: str | None = None,
-) -> Path:
-    """Devuelve la ruta al MP3 en cache (y guarda .timings.json con sentences y words), o lo sintetiza con edge-tts."""
+    media_cache: MediaCache | None = None,
+) -> TtsAudioResult:
+    """Sintetiza o lee desde MediaCache (disco local en local, R2/temp en cloud) el MP3 y sus timings."""
     cleaned = strip_code_blocks_and_markdown_for_tts(text)
     if not cleaned:
         raise TtsSynthesisError("El nodo no tiene story_script para sintetizar.")
 
+    cache = media_cache if media_cache is not None else get_media_cache()
     voices_to_try = [voice] if voice else list(DEFAULT_VOICES)
     primary_voice = voices_to_try[0]
-    target_path = cached_tts_path(course_id, cleaned, primary_voice)
-    timings_path = cached_tts_timings_path(course_id, cleaned, primary_voice)
-    if target_path.is_file() and target_path.stat().st_size > 0:
-        if not timings_path.is_file():
+    mp3_key, timings_key = _node_tts_keys(
+        course_id,
+        cleaned,
+        primary_voice,
+        shared_cloud=cache.is_shared_cloud,
+    )
+
+    cached_bytes = cache.get_bytes(mp3_key)
+    if cached_bytes:
+        if not cache.exists(timings_key):
             fallback_payload = _normalize_timings_payload(cleaned, {})
-            timings_path.write_text(json.dumps(fallback_payload, ensure_ascii=False), encoding="utf-8")
-        return target_path
+            cache.put_bytes(
+                timings_key,
+                json.dumps(fallback_payload, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json",
+            )
+        local_path = None if cache.is_shared_cloud else cache.materialize_path(mp3_key)
+        return TtsAudioResult(
+            audio_bytes=cached_bytes,
+            storage_key=mp3_key,
+            cache_hit=True,
+            backend=cache.backend_name,
+            local_path=local_path,
+        )
 
     last_err: Exception | None = None
-    tmp_path = target_path.with_suffix(".tmp.mp3")
+    tmp_path = _temp_synth_path("brotal_node_tts")
     for candidate_voice in voices_to_try:
         try:
             timings_result = await _run_edge_tts(cleaned, candidate_voice, tmp_path)
             if tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                tmp_path.replace(target_path)
+                audio_bytes = tmp_path.read_bytes()
+                tmp_path.unlink(missing_ok=True)
                 normalized = _normalize_timings_payload(cleaned, timings_result)
-                timings_path.write_text(
-                    json.dumps(normalized, ensure_ascii=False),
-                    encoding="utf-8",
+                cache.put_bytes(mp3_key, audio_bytes, content_type="audio/mpeg")
+                cache.put_bytes(
+                    timings_key,
+                    json.dumps(normalized, ensure_ascii=False).encode("utf-8"),
+                    content_type="application/json",
                 )
-                return target_path
+                local_path = None if cache.is_shared_cloud else cache.materialize_path(mp3_key)
+                return TtsAudioResult(
+                    audio_bytes=audio_bytes,
+                    storage_key=mp3_key,
+                    cache_hit=False,
+                    backend=cache.backend_name,
+                    local_path=local_path,
+                )
             raise TtsSynthesisError("edge-tts genero un archivo vacio")
         except (OSError, RuntimeError, ValueError, TtsSynthesisError) as exc:
             last_err = exc
@@ -351,38 +452,81 @@ async def synthesize_node_tts(
     raise TtsSynthesisError(f"No se pudo sintetizar audio edge-tts: {last_err}") from last_err
 
 
+async def synthesize_node_tts(
+    *,
+    course_id: str,
+    text: str,
+    voice: str | None = None,
+    media_cache: MediaCache | None = None,
+) -> Path:
+    """Devuelve la ruta al MP3 en cache (y guarda .timings.json con sentences y words), o lo sintetiza con edge-tts."""
+    cache = media_cache if media_cache is not None else get_media_cache()
+    res = await synthesize_node_tts_media(
+        course_id=course_id,
+        text=text,
+        voice=voice,
+        media_cache=cache,
+    )
+    if res.local_path is not None and res.local_path.is_file():
+        return res.local_path
+    materialized = cache.materialize_path(res.storage_key, data=res.audio_bytes)
+    if materialized is None:
+        raise TtsSynthesisError("No se pudo materializar el audio TTS.")
+    return materialized
+
+
 def get_node_tts_timings_data(
     *,
     course_id: str,
     text: str,
     voice: str | None = None,
+    media_cache: MediaCache | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Devuelve {'sentences': [...], 'words': [...]} asegurando que words nunca quede vacio."""
     cleaned = strip_code_blocks_and_markdown_for_tts(text)
     if not cleaned:
         return {"sentences": [], "words": []}
+    cache = media_cache if media_cache is not None else get_media_cache()
     voices_to_try = [voice] if voice else list(DEFAULT_VOICES)
     for candidate_voice in voices_to_try:
-        t_path = cached_tts_timings_path(course_id, cleaned, candidate_voice)
-        if t_path.is_file():
+        _, timings_key = _node_tts_keys(
+            course_id,
+            cleaned,
+            candidate_voice,
+            shared_cloud=cache.is_shared_cloud,
+        )
+        raw_bytes = cache.get_bytes(timings_key)
+        if raw_bytes:
             try:
-                loaded = json.loads(t_path.read_text(encoding="utf-8"))
+                loaded = json.loads(raw_bytes.decode("utf-8"))
                 return _normalize_timings_payload(cleaned, loaded)
-            except json.JSONDecodeError:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 break
     return _normalize_timings_payload(cleaned, {})
 
 
-def clear_node_tts_cache(course_id: str, text: str | None = None) -> None:
-    """Elimina archivos .mp3 y .timings.json en cache al regenerar una historia."""
+def clear_node_tts_cache(
+    course_id: str,
+    text: str | None = None,
+    *,
+    media_cache: MediaCache | None = None,
+) -> None:
+    """Elimina archivos .mp3 y .timings.json en cache local al regenerar una historia (no borra cache compartida Cloud)."""
     if not text or not text.strip():
+        return
+    cache = media_cache if media_cache is not None else get_media_cache()
+    if cache.is_shared_cloud:
         return
     cleaned = strip_code_blocks_and_markdown_for_tts(text) or text.strip()
     for candidate_voice in DEFAULT_VOICES:
-        mp3_file = cached_tts_path(course_id, cleaned, candidate_voice)
-        timings_file = cached_tts_timings_path(course_id, cleaned, candidate_voice)
-        mp3_file.unlink(missing_ok=True)
-        timings_file.unlink(missing_ok=True)
+        mp3_key, timings_key = _node_tts_keys(
+            course_id,
+            cleaned,
+            candidate_voice,
+            shared_cloud=False,
+        )
+        cache.delete(mp3_key)
+        cache.delete(timings_key)
 
 
 def _prepare_phrase_for_tts(text: str, lang: str) -> str:
@@ -392,15 +536,16 @@ def _prepare_phrase_for_tts(text: str, lang: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip()
 
 
-async def synthesize_phrase_tts(
+async def synthesize_phrase_tts_media(
     *,
     course_id: str,
     text: str,
     lang: Literal["en", "es"] = "en",
     accent: Literal["us", "gb", "au"] = "us",
     voice_role: str = "default",
-) -> Path:
-    """Sintetiza y cachea por SHA-256 una frase corta en ingles o espanol en ~/.brotal/tts_cache/{course_id}/."""
+    media_cache: MediaCache | None = None,
+) -> TtsAudioResult:
+    """Sintetiza y cachea por SHA-256 una frase corta usando MediaCache (disco local o R2/temp en Cloud)."""
     raw = (text or "").strip()
     if not raw:
         raise ValueError("El texto para TTS no puede estar vacio.")
@@ -423,25 +568,45 @@ async def synthesize_phrase_tts(
             voices_to_try = accent_voices
 
     primary_voice = voices_to_try[0]
-    safe_course = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in course_id) or "default"
-    course_dir = tts_cache_dir() / safe_course
-    course_dir.mkdir(parents=True, exist_ok=True)
+    cache = media_cache if media_cache is not None else get_media_cache()
+    key = _phrase_tts_key(
+        course_id,
+        spoken,
+        lang=lang,
+        accent=accent,
+        norm_role=norm_role,
+        primary_voice=primary_voice,
+        shared_cloud=cache.is_shared_cloud,
+    )
 
-    digest = hashlib.sha256(
-        f"phrase::{lang}::{accent}::{norm_role}::{primary_voice}::{spoken}".encode()
-    ).hexdigest()[:32]
-    target_path = course_dir / f"{digest}.mp3"
-    if target_path.is_file() and target_path.stat().st_size > 0:
-        return target_path
+    cached_bytes = cache.get_bytes(key)
+    if cached_bytes:
+        local_path = None if cache.is_shared_cloud else cache.materialize_path(key)
+        return TtsAudioResult(
+            audio_bytes=cached_bytes,
+            storage_key=key,
+            cache_hit=True,
+            backend=cache.backend_name,
+            local_path=local_path,
+        )
 
     last_err: Exception | None = None
-    tmp_path = target_path.with_suffix(".tmp.mp3")
+    tmp_path = _temp_synth_path("brotal_phrase_tts")
     for candidate_voice in voices_to_try:
         try:
             await _run_edge_tts(spoken, candidate_voice, tmp_path)
             if tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                tmp_path.replace(target_path)
-                return target_path
+                audio_bytes = tmp_path.read_bytes()
+                tmp_path.unlink(missing_ok=True)
+                cache.put_bytes(key, audio_bytes, content_type="audio/mpeg")
+                local_path = None if cache.is_shared_cloud else cache.materialize_path(key)
+                return TtsAudioResult(
+                    audio_bytes=audio_bytes,
+                    storage_key=key,
+                    cache_hit=False,
+                    backend=cache.backend_name,
+                    local_path=local_path,
+                )
             raise TtsSynthesisError("edge-tts genero un archivo vacio")
         except (OSError, RuntimeError, ValueError, TtsSynthesisError) as exc:
             last_err = exc
@@ -451,39 +616,106 @@ async def synthesize_phrase_tts(
     raise TtsSynthesisError(f"No se pudo sintetizar frase edge-tts: {last_err}") from last_err
 
 
+async def synthesize_phrase_tts(
+    *,
+    course_id: str,
+    text: str,
+    lang: Literal["en", "es"] = "en",
+    accent: Literal["us", "gb", "au"] = "us",
+    voice_role: str = "default",
+    media_cache: MediaCache | None = None,
+) -> Path:
+    """Sintetiza y cachea por SHA-256 una frase corta en ingles o espanol."""
+    cache = media_cache if media_cache is not None else get_media_cache()
+    res = await synthesize_phrase_tts_media(
+        course_id=course_id,
+        text=text,
+        lang=lang,
+        accent=accent,
+        voice_role=voice_role,
+        media_cache=cache,
+    )
+    if res.local_path is not None and res.local_path.is_file():
+        return res.local_path
+    materialized = cache.materialize_path(res.storage_key, data=res.audio_bytes)
+    if materialized is None:
+        raise TtsSynthesisError("No se pudo materializar el audio de la frase TTS.")
+    return materialized
+
+
 def cinema_act_audio_path(course_id: str, text: str, voice: str | None = None) -> Path:
     """Ruta determinista en cache (~/.brotal/tts_cache/{course_id}/cinema_{hash}.mp3) para un acto de Modo Cine."""
     primary_voice = voice or DEFAULT_VOICES[0]
     cleaned = strip_code_blocks_and_markdown_for_tts(text).strip() or (text or "").strip()
-    safe_course = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in course_id) or "default"
+    safe_course = _safe_course_segment(course_id)
     course_dir = tts_cache_dir() / safe_course
     course_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(f"cinema::{primary_voice}::{cleaned}".encode()).hexdigest()[:24]
     return course_dir / f"cinema_{digest}.mp3"
 
 
+def has_cinema_act_audio(
+    course_id: str,
+    text: str,
+    voice: str | None = None,
+    *,
+    media_cache: MediaCache | None = None,
+) -> bool:
+    """Verifica si el audio del acto de Modo Cine existe en el MediaCache activo (disco local o R2)."""
+    cleaned = strip_code_blocks_and_markdown_for_tts(text).strip() or (text or "").strip()
+    if not cleaned:
+        return False
+    primary_voice = voice or DEFAULT_VOICES[0]
+    cache = media_cache if media_cache is not None else get_media_cache()
+    key = _cinema_act_key(course_id, cleaned, primary_voice, shared_cloud=cache.is_shared_cloud)
+    return cache.exists(key)
+
+
+def get_cinema_act_audio_bytes(
+    course_id: str,
+    text: str,
+    voice: str | None = None,
+    *,
+    media_cache: MediaCache | None = None,
+) -> bytes | None:
+    """Lee los bytes MP3 de un acto de Modo Cine desde el MediaCache activo (disco local o R2)."""
+    cleaned = strip_code_blocks_and_markdown_for_tts(text).strip() or (text or "").strip()
+    if not cleaned:
+        return None
+    primary_voice = voice or DEFAULT_VOICES[0]
+    cache = media_cache if media_cache is not None else get_media_cache()
+    key = _cinema_act_key(course_id, cleaned, primary_voice, shared_cloud=cache.is_shared_cloud)
+    return cache.get_bytes(key)
+
+
 async def _synthesize_single_cinema_act(
     course_id: str,
     text: str,
     voice: str | None = None,
+    media_cache: MediaCache | None = None,
 ) -> Path | None:
     cleaned = strip_code_blocks_and_markdown_for_tts(text).strip() or (text or "").strip()
     if not cleaned:
         return None
 
+    cache = media_cache if media_cache is not None else get_media_cache()
     voices_to_try = [voice] if voice else list(DEFAULT_VOICES)
     primary_voice = voices_to_try[0]
-    target_path = cinema_act_audio_path(course_id, cleaned, primary_voice)
-    if target_path.is_file() and target_path.stat().st_size > 0:
-        return target_path
+    key = _cinema_act_key(course_id, cleaned, primary_voice, shared_cloud=cache.is_shared_cloud)
 
-    tmp_path = target_path.with_name(f"{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp3")
+    cached_bytes = cache.get_bytes(key)
+    if cached_bytes:
+        return cache.materialize_path(key, data=cached_bytes)
+
+    tmp_path = _temp_synth_path("brotal_cinema_tts")
     for candidate_voice in voices_to_try:
         try:
             await _run_edge_tts(cleaned, candidate_voice, tmp_path)
             if tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                tmp_path.replace(target_path)
-                return target_path
+                audio_bytes = tmp_path.read_bytes()
+                tmp_path.unlink(missing_ok=True)
+                cache.put_bytes(key, audio_bytes, content_type="audio/mpeg")
+                return cache.materialize_path(key, data=audio_bytes)
             tmp_path.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001 - degradacion silenciosa por acto si falla red/edge-tts
             tmp_path.unlink(missing_ok=True)
@@ -496,12 +728,13 @@ async def synthesize_cinema_act_audios(
     course_id: str,
     texts: list[str],
     voice: str | None = None,
+    media_cache: MediaCache | None = None,
 ) -> list[Path | None]:
     """Sintetiza en paralelo los mini-MP3 de cada acto de Modo Cine, devolviendo None por acto fallido."""
     if not texts:
         return []
     raw_results = await asyncio.gather(
-        *(_synthesize_single_cinema_act(course_id, text, voice=voice) for text in texts),
+        *(_synthesize_single_cinema_act(course_id, text, voice=voice, media_cache=media_cache) for text in texts),
         return_exceptions=True,
     )
     return [res if isinstance(res, Path) else None for res in raw_results]

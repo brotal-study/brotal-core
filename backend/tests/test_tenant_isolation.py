@@ -388,8 +388,13 @@ def test_tenant_isolation_chat_and_files_chunks(client: TestClient, cloud_env: N
         data={"course_code": "INF999", "title": "Sistemas Avanzados Alice", "mode": "replace"},
         files=[("files", ("secreto_alice.md", alice_md, "text/markdown"))],
     )
-    assert ing_a.status_code == 200, ing_a.text
-    cid_a = ing_a.json()["course_id"]
+    assert ing_a.status_code == 202, ing_a.text
+    job_a_id = ing_a.json()["job_id"]
+    job_a = client.get(f"/api/v1/jobs/{job_a_id}", headers=headers_a)
+    assert job_a.status_code == 200, job_a.text
+    assert job_a.json()["status"] == "completed"
+    assert client.get(f"/api/v1/jobs/{job_a_id}", headers=headers_b).status_code == 404
+    cid_a = job_a.json()["result"]["course_id"]
 
     ing_b = client.post(
         "/api/v1/courses/ingest-local",
@@ -397,8 +402,13 @@ def test_tenant_isolation_chat_and_files_chunks(client: TestClient, cloud_env: N
         data={"course_code": "INF999", "title": "Sistemas Avanzados Bob", "mode": "replace"},
         files=[("files", ("apunte_bob.md", bob_md, "text/markdown"))],
     )
-    assert ing_b.status_code == 200, ing_b.text
-    cid_b = ing_b.json()["course_id"]
+    assert ing_b.status_code == 202, ing_b.text
+    job_b_id = ing_b.json()["job_id"]
+    job_b = client.get(f"/api/v1/jobs/{job_b_id}", headers=headers_b)
+    assert job_b.status_code == 200, job_b.text
+    assert job_b.json()["status"] == "completed"
+    assert client.get(f"/api/v1/jobs/{job_b_id}", headers=headers_a).status_code == 404
+    cid_b = job_b.json()["result"]["course_id"]
     assert cid_a == cid_b == "local-inf999"
 
     # 1. Listado de archivos 100 % aislado
