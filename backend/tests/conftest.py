@@ -13,6 +13,7 @@ from app.main import app
 def isolated_brotal_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "brotal_home"
     monkeypatch.setenv("BROTAL_HOME", str(home))
+    monkeypatch.setenv("BROTAL_DISABLE_UPDATE_CHECK", "1")
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OLLAMA_URL", raising=False)

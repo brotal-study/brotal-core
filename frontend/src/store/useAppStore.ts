@@ -1,5 +1,16 @@
 import { create } from 'zustand'
 import {
+  DEFAULT_LOCAL_CAPABILITIES,
+  getCapabilities,
+  getQuota,
+  getSystemVersion,
+  registerApiClientHooks,
+  type Capabilities,
+  type CloudLimitDetail,
+  type QuotaStatus,
+  type SystemVersionInfo,
+} from '../api/client'
+import {
   bulkApproveCareer,
   createManualCourse,
   deleteCourse,
@@ -13,6 +24,12 @@ import {
   type CourseProgressSummary,
 } from '../api/curriculum'
 import type { CareerManifest, Course, CourseStatus, PackSummary } from '../api/types'
+import {
+  getCloudAccessToken,
+  initCloudAuthSession,
+  signOutCloud,
+  type AuthUser,
+} from '../cloud/supabase'
 import { useStudyStore } from './useStudyStore'
 
 export type Theme = 'dark' | 'light'
@@ -35,6 +52,27 @@ export interface ManualCourse {
 }
 
 interface AppState {
+  // Capacidades del servidor (GET /api/v1/capabilities) y arranque unificado local/cloud
+  capabilities: Capabilities
+  capabilitiesLoaded: boolean
+  authChecked: boolean
+  authUser: AuthUser | null
+  authNotice: string | null
+  bootstrap: () => Promise<void>
+  signOut: () => Promise<void>
+  clearAuthNotice: () => void
+
+  // Estado de cuota y modales Cloud (solo activos en APP_MODE=cloud)
+  quota: QuotaStatus | null
+  quotaLoading: boolean
+  refreshQuota: () => Promise<void>
+  cloudLimitModal: CloudLimitDetail | null
+  openCloudLimitModal: (detail: CloudLimitDetail) => void
+  dismissCloudLimitModal: () => void
+  upgradeModalOpen: boolean
+  openUpgradeModal: () => void
+  closeUpgradeModal: () => void
+
   // Inicializacion desde FastAPI
   hydrated: boolean
   hydrate: () => Promise<void>
@@ -44,7 +82,7 @@ interface AppState {
   setTheme: (t: Theme) => void
   toggleTheme: () => void
 
-  // Perfil y estado de malla/ramos persistidos en SQLite via FastAPI
+  // Perfil y estado de malla/ramos persistidos via FastAPI
   profile: LocalProfile | null
   statuses: Record<string, CourseStatus>
   manualCourses: ManualCourse[]
@@ -65,6 +103,10 @@ interface AppState {
   packs: Record<string, PackSummary> // por course_code
   courseProgress: Record<string, CourseProgressSummary> // por course_code
   loadCareer: () => Promise<void>
+
+  // Version instalada y verificacion ligera de actualizaciones (solo local)
+  systemVersion: SystemVersionInfo | null
+  loadSystemVersion: () => Promise<void>
 }
 
 const initialTheme = (): Theme =>
@@ -75,9 +117,166 @@ function applyTheme(t: Theme) {
   document.documentElement.classList.toggle('dark', t === 'dark')
 }
 
+let bootstrapPromise: Promise<void> | null = null
+let quotaInFlight: Promise<void> | null = null
+let activeCloudUserId: string | null = null
+let authUnsubscribe: (() => void) | null = null
+
 export const useAppStore = create<AppState>()((set, get) => ({
+  capabilities: DEFAULT_LOCAL_CAPABILITIES,
+  capabilitiesLoaded: false,
+  authChecked: false,
+  authUser: null,
+  authNotice: null,
+
+  bootstrap: async () => {
+    if (bootstrapPromise) return bootstrapPromise
+    bootstrapPromise = (async () => {
+      let caps = DEFAULT_LOCAL_CAPABILITIES
+      try {
+        caps = await getCapabilities()
+      } catch {
+        caps = DEFAULT_LOCAL_CAPABILITIES
+      }
+
+      set({
+        capabilities: caps,
+        capabilitiesLoaded: true,
+      })
+
+      if (caps.auth_required) {
+        if (authUnsubscribe) {
+          authUnsubscribe()
+          authUnsubscribe = null
+        }
+
+        let initialResolved = false
+        await new Promise<void>((resolveInitial) => {
+          void initCloudAuthSession((user) => {
+            const prevUserId = activeCloudUserId
+            const nextUserId = user?.id ?? null
+
+            if (user) {
+              activeCloudUserId = nextUserId
+              set({ authUser: user, authChecked: true, authNotice: null })
+              if (prevUserId !== nextUserId || !get().hydrated) {
+                set({ hydrated: false })
+                void Promise.all([get().hydrate(), get().refreshQuota()])
+              }
+            } else {
+              activeCloudUserId = null
+              useStudyStore.setState({ tree: null, selectedNodeId: null, status: 'idle' })
+              set({
+                authUser: null,
+                authChecked: true,
+                hydrated: true,
+                profile: null,
+                career: null,
+                packs: {},
+                courseProgress: {},
+                statuses: {},
+                manualCourses: [],
+                installedPacks: {},
+                activeCourseId: null,
+                quota: null,
+                cloudLimitModal: null,
+                upgradeModalOpen: false,
+              })
+            }
+
+            if (!initialResolved) {
+              initialResolved = true
+              resolveInitial()
+            }
+          })
+            .then((unsub) => {
+              authUnsubscribe = unsub
+            })
+            .catch(() => {
+              activeCloudUserId = null
+              set({ authUser: null, authChecked: true, hydrated: true })
+              if (!initialResolved) {
+                initialResolved = true
+                resolveInitial()
+              }
+            })
+        })
+        return
+      }
+
+      // Modo local: sin auth ni cuotas, mantiene flujo historico intacto
+      set({ authChecked: true, authUser: null })
+      await get().hydrate()
+      if (caps.updater_enabled) {
+        void get().loadSystemVersion()
+      }
+    })()
+
+    return bootstrapPromise
+  },
+
+  signOut: async () => {
+    activeCloudUserId = null
+    await signOutCloud()
+    useStudyStore.setState({ tree: null, selectedNodeId: null, status: 'idle' })
+    set({
+      authUser: null,
+      authNotice: null,
+      hydrated: true,
+      profile: null,
+      career: null,
+      packs: {},
+      courseProgress: {},
+      statuses: {},
+      manualCourses: [],
+      installedPacks: {},
+      activeCourseId: null,
+      quota: null,
+      cloudLimitModal: null,
+      upgradeModalOpen: false,
+    })
+  },
+
+  clearAuthNotice: () => set({ authNotice: null }),
+
+  quota: null,
+  quotaLoading: false,
+  refreshQuota: async () => {
+    const state = get()
+    if (!state.capabilities.quota_enabled) return
+    if (state.capabilities.auth_required && !state.authUser) return
+    if (quotaInFlight) return quotaInFlight
+
+    quotaInFlight = (async () => {
+      set({ quotaLoading: true })
+      try {
+        const status = await getQuota()
+        set({ quota: status })
+      } catch {
+        // Silencioso para no interrumpir la vista actual
+      } finally {
+        set({ quotaLoading: false })
+        quotaInFlight = null
+      }
+    })()
+
+    return quotaInFlight
+  },
+
+  cloudLimitModal: null,
+  openCloudLimitModal: (detail) => set({ cloudLimitModal: detail }),
+  dismissCloudLimitModal: () => set({ cloudLimitModal: null }),
+  upgradeModalOpen: false,
+  openUpgradeModal: () => set({ upgradeModalOpen: true, cloudLimitModal: null }),
+  closeUpgradeModal: () => set({ upgradeModalOpen: false }),
+
   hydrated: false,
   hydrate: async () => {
+    const state = get()
+    if (state.capabilities.auth_required && !state.authUser) {
+      set({ hydrated: true })
+      return
+    }
     try {
       const [apiProf, userCourses] = await Promise.all([getProfile(), listUserCourses()])
       applyTheme(apiProf.theme)
@@ -110,11 +309,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
         }
       }
 
-      const hasConfiguredProfile =
-        apiProf.career_id !== null ||
-        apiProf.curriculum_mode === 'free' ||
-        apiProf.display_name !== 'Estudiante' ||
-        userCourses.length > 0
+      const isCloud = get().capabilities.mode === 'cloud'
+      const hasConfiguredProfile = isCloud
+        ? apiProf.career_id !== null ||
+          apiProf.curriculum_mode === 'free' ||
+          userCourses.length > 0
+        : apiProf.career_id !== null ||
+          apiProf.curriculum_mode === 'free' ||
+          apiProf.display_name !== 'Estudiante' ||
+          userCourses.length > 0
 
       const profile: LocalProfile | null = hasConfiguredProfile
         ? {
@@ -146,6 +349,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   setTheme: (theme) => {
     applyTheme(theme)
     set({ theme })
+    const st = get()
+    if (st.capabilities.auth_required && !st.authUser) return
     void patchProfile({ theme }).catch(() => undefined)
   },
   toggleTheme: () => get().setTheme(get().theme === 'dark' ? 'light' : 'dark'),
@@ -240,7 +445,59 @@ export const useAppStore = create<AppState>()((set, get) => ({
         : st.installedPacks,
     }))
   },
+
+  systemVersion: null,
+  loadSystemVersion: async () => {
+    if (!get().capabilities.updater_enabled) return
+    try {
+      const info = await getSystemVersion()
+      set({ systemVersion: info })
+    } catch {
+      // Silencioso si el backend no responde o no hay red
+    }
+  },
 }))
+
+registerApiClientHooks({
+  isCloudAuthEnabled: () => useAppStore.getState().capabilities.auth_required,
+  isQuotaEnabled: () => useAppStore.getState().capabilities.quota_enabled,
+  getAccessToken: () => getCloudAccessToken(),
+  onCloudLimit: (detail) => {
+    const st = useAppStore.getState()
+    if (detail.code === 'QUOTA_EXCEEDED' && st.quota && typeof detail.remaining_pct === 'number') {
+      useAppStore.setState({
+        quota: {
+          ...st.quota,
+          remaining_pct: detail.remaining_pct,
+          reset_at: detail.reset_at ?? st.quota.reset_at,
+        },
+        cloudLimitModal: detail,
+      })
+    } else {
+      st.openCloudLimitModal(detail)
+    }
+    void st.refreshQuota()
+  },
+  onUnauthorized: () => {
+    const st = useAppStore.getState()
+    if (!st.capabilities.auth_required || !st.authUser) return
+    activeCloudUserId = null
+    void signOutCloud()
+    useStudyStore.setState({ tree: null, selectedNodeId: null, status: 'idle' })
+    useAppStore.setState({
+      authUser: null,
+      authNotice: 'Tu sesión expiró. Vuelve a ingresar para continuar.',
+      profile: null,
+      career: null,
+      quota: null,
+      cloudLimitModal: null,
+      upgradeModalOpen: false,
+    })
+  },
+  onQuotaRefreshNeeded: () => {
+    void useAppStore.getState().refreshQuota()
+  },
+})
 
 /** Lista unificada de ramos segun el perfil (malla o manuales). */
 export function selectCourses(s: Pick<AppState, 'career' | 'profile' | 'manualCourses'>): Course[] {

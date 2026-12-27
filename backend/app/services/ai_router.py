@@ -19,13 +19,17 @@ from typing import Any
 
 import httpx
 
+from app.cloud.quota import is_degraded_model_mode, record_llm_usage
 from app.config import (
     DEFAULT_GROQ_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     FALLBACK_GROQ_MODEL,
     configured_providers,
+    get_cloud_degraded_gemini_model,
+    get_cloud_degraded_groq_model,
     get_secret,
+    is_cloud_mode,
 )
 from app.services.evaluator import evaluate_rubric
 from app.services.math_verifier import (
@@ -766,6 +770,78 @@ class AiCompletion:
     text: str
     provider: str
     model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_microusd: int = 0
+
+
+# Tarifas de referencia estimadas en USD por 1M de tokens: (input_usd_per_1m, output_usd_per_1m).
+# Equivalencia exacta: 1 USD por 1M tokens == 1 microUSD por token.
+MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    # Groq
+    "llama-3.3-70b-versatile": (0.59, 0.79),
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "openai/gpt-oss-120b": (0.15, 0.60),
+    "openai/gpt-oss-20b": (0.075, 0.30),
+    # Gemini
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "gemini-flash-latest": (0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-2.0-flash-lite": (0.075, 0.30),
+}
+
+PROVIDER_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "groq": (0.59, 0.79),
+    "gemini": (0.30, 2.50),
+    "ollama": (0.0, 0.0),
+}
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _resolve_model_pricing(provider: str, model: str) -> tuple[float, float]:
+    prov = (provider or "").strip().lower()
+    if prov == "ollama":
+        return (0.0, 0.0)
+
+    norm_model = (model or "").strip().lower().removeprefix("models/")
+
+    if norm_model in MODEL_PRICING_USD_PER_1M:
+        return MODEL_PRICING_USD_PER_1M[norm_model]
+
+    for key in sorted(MODEL_PRICING_USD_PER_1M, key=len, reverse=True):
+        if norm_model.startswith((f"{key}-", f"{key}:")):
+            return MODEL_PRICING_USD_PER_1M[key]
+
+    return PROVIDER_DEFAULT_PRICING_USD_PER_1M.get(prov, (0.0, 0.0))
+
+
+def estimate_completion_cost_microusd(
+    provider: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> int:
+    """Estima el costo de una completacion en microUSD (1 USD = 1_000_000 microUSD)."""
+    safe_in = _safe_nonneg_int(input_tokens)
+    safe_out = _safe_nonneg_int(output_tokens)
+    if safe_in == 0 and safe_out == 0:
+        return 0
+    in_rate, out_rate = _resolve_model_pricing(provider, model)
+    if in_rate <= 0.0 and out_rate <= 0.0:
+        return 0
+    return round(safe_in * in_rate + safe_out * out_rate)
 
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -1089,6 +1165,14 @@ def transcribe_audio_with_groq(
         text = str(payload.get("text") or "").strip()
         if not text:
             raise AiProviderError("Groq Whisper devolvió una transcripción vacía.")
+        est_seconds = max(1, round(len(audio_bytes) / 16_000))
+        record_llm_usage(
+            provider="groq-whisper",
+            model=DEFAULT_GROQ_STT_MODEL,
+            input_tokens=0,
+            output_tokens=0,
+            cost_microusd=est_seconds * 11,
+        )
         return text
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AiProviderError) as exc:
         clean_err = _sanitize_error_text(str(exc), api_key)
@@ -1137,7 +1221,19 @@ def call_groq(
         content = str(data["choices"][0]["message"]["content"]).strip()
         if not content:
             raise AiProviderError("Groq devolvio respuesta vacia")
-        return AiCompletion(text=content, provider="groq", model=candidate_model)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        input_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+        output_tokens = _safe_nonneg_int(usage.get("completion_tokens"))
+        return AiCompletion(
+            text=content,
+            provider="groq",
+            model=candidate_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_microusd=estimate_completion_cost_microusd(
+                "groq", candidate_model, input_tokens, output_tokens
+            ),
+        )
 
     last_err: str = "error desconocido"
     # 1. Intento principal
@@ -1241,7 +1337,19 @@ def call_gemini(
             if not text:
                 last_err = f"{candidate_model}: Gemini devolvio respuesta vacia"
                 continue
-            return AiCompletion(text=text, provider="gemini", model=candidate_model)
+            usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            input_tokens = _safe_nonneg_int(usage.get("promptTokenCount"))
+            output_tokens = _safe_nonneg_int(usage.get("candidatesTokenCount"))
+            return AiCompletion(
+                text=text,
+                provider="gemini",
+                model=candidate_model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                estimated_cost_microusd=estimate_completion_cost_microusd(
+                    "gemini", candidate_model, input_tokens, output_tokens
+                ),
+            )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             last_err = _sanitize_error_text(str(exc), api_key)
@@ -1290,7 +1398,16 @@ def call_ollama(
         text = str(data.get("message", {}).get("content", "")).strip()
         if not text:
             raise AiProviderError("Ollama devolvio respuesta vacia")
-        return AiCompletion(text=text, provider="ollama", model=chosen_model)
+        input_tokens = _safe_nonneg_int(data.get("prompt_eval_count"))
+        output_tokens = _safe_nonneg_int(data.get("eval_count"))
+        return AiCompletion(
+            text=text,
+            provider="ollama",
+            model=chosen_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_microusd=0,
+        )
     except Exception as exc:
         raise AiProviderError(f"Ollama fallo: {exc}") from exc
 
@@ -1334,7 +1451,11 @@ def complete_chat(
 ) -> AiCompletion:
     """Ejecuta una completacion rotando entre los proveedores gratuitos disponibles."""
     status = configured_providers()
+    if is_cloud_mode():
+        status = {**status, "ollama": False}
     order = _provider_order(preferred_provider, status)
+    if is_cloud_mode():
+        order = [p for p in order if p != "ollama"]
     if not order:
         raise AiProviderError("No hay proveedores IA configurados (configura Groq, Gemini u Ollama)")
 
@@ -1348,6 +1469,10 @@ def complete_chat(
     ):
         order = ["gemini", *[p for p in order if p != "gemini"]]
 
+    degraded = is_degraded_model_mode()
+    degraded_groq = get_cloud_degraded_groq_model() if degraded else None
+    degraded_gemini = get_cloud_degraded_gemini_model() if degraded else None
+
     extra_kw: dict[str, Any] = {}
     if max_tokens is not None:
         extra_kw["max_tokens"] = max_tokens
@@ -1358,18 +1483,41 @@ def complete_chat(
     for provider in order:
         try:
             if provider == "groq":
-                return call_groq(
+                comp = call_groq(
+                    messages,
+                    model=degraded_groq,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    allow_small_fallback=True if degraded else allow_small_fallback,
+                    **extra_kw,
+                )
+            elif provider == "gemini":
+                comp = call_gemini(
+                    messages,
+                    model=degraded_gemini,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    **extra_kw,
+                )
+            elif provider == "ollama":
+                ollama_kw = {"timeout": timeout} if timeout is not None else {}
+                comp = call_ollama(
                     messages,
                     json_mode=json_mode,
                     temperature=temperature,
-                    allow_small_fallback=allow_small_fallback,
-                    **extra_kw,
+                    **ollama_kw,
                 )
-            if provider == "gemini":
-                return call_gemini(messages, json_mode=json_mode, temperature=temperature, **extra_kw)
-            if provider == "ollama":
-                ollama_kw = {"timeout": timeout} if timeout is not None else {}
-                return call_ollama(messages, json_mode=json_mode, temperature=temperature, **ollama_kw)
+            else:
+                continue
+
+            record_llm_usage(
+                provider=comp.provider,
+                model=comp.model,
+                input_tokens=comp.input_tokens,
+                output_tokens=comp.output_tokens,
+                cost_microusd=comp.estimated_cost_microusd,
+            )
+            return comp
         except (AiProviderError, httpx.HTTPError, ValueError, TypeError) as exc:
             errors.append(f"{provider}: {_sanitize_error_text(str(exc))}")
             continue
@@ -2384,6 +2532,116 @@ def evaluate_math_fallback_deterministic(
         "routing_suggestion": routing_suggestion,
         "provider": "local_fallback",
         "model": "local-fallback",
+    }
+
+
+def is_prompt_deterministic(prompt: dict[str, Any]) -> bool:
+    """Determina si un EvalPrompt individual puede verificarse 100% sin LLM."""
+    ct = str(prompt.get("challenge_type") or "concept").strip().lower()
+    if ct in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES:
+        return True
+    idata = prompt.get("interaction_data")
+    if not isinstance(idata, dict):
+        return False
+    if ct == "numeric_solve":
+        expected = idata.get("expected_value")
+        return isinstance(expected, (int, float)) and not isinstance(expected, bool)
+    if ct == "math_error":
+        steps = idata.get("steps")
+        return isinstance(steps, list) and len(steps) > 0
+    return False
+
+
+def is_evaluation_deterministic(eval_prompts: list[dict[str, Any]]) -> bool:
+    """Devuelve True solo si TODOS los prompts del nodo son verificables determinísticamente (0 u en Cloud)."""
+    return bool(eval_prompts) and all(is_prompt_deterministic(q) for q in eval_prompts)
+
+
+def evaluate_prompts_deterministic(
+    *,
+    node_title: str,
+    eval_prompts: list[dict[str, Any]],
+    answers_by_prompt: dict[str, str],
+) -> dict[str, Any]:
+    """Evalua determinísticamente prompts interactivos de idioma y/o math_verifier sin invocar LLM."""
+    lang_prompts = [
+        q
+        for q in eval_prompts
+        if str(q.get("challenge_type") or "").strip().lower() in LANGUAGE_INTERACTIVE_CHALLENGE_TYPES
+    ]
+    math_prompts = [q for q in eval_prompts if q not in lang_prompts]
+
+    if lang_prompts and not math_prompts:
+        res = evaluate_language_fallback_deterministic(
+            node_title=node_title,
+            eval_prompts=eval_prompts,
+            answers_by_prompt=answers_by_prompt,
+        )
+        return {**res, "provider": "deterministic", "model": "deterministic-verifier"}
+
+    if math_prompts and not lang_prompts:
+        res = evaluate_math_fallback_deterministic(
+            node_title=node_title,
+            eval_prompts=eval_prompts,
+            answers_by_prompt=answers_by_prompt,
+        )
+        return {**res, "provider": "deterministic", "model": "deterministic-verifier"}
+
+    lang_res = evaluate_language_fallback_deterministic(
+        node_title=node_title,
+        eval_prompts=lang_prompts,
+        answers_by_prompt=answers_by_prompt,
+    )
+    math_res = evaluate_math_fallback_deterministic(
+        node_title=node_title,
+        eval_prompts=math_prompts,
+        answers_by_prompt=answers_by_prompt,
+    )
+    covered_points = [*lang_res["covered_points"], *math_res["covered_points"]]
+    imprecisions = [*lang_res["imprecisions"], *math_res["imprecisions"]]
+    reviews_by_id = {
+        str(r["prompt_id"]): r
+        for r in [*lang_res["prompt_reviews"], *math_res["prompt_reviews"]]
+    }
+    ordered_reviews = [
+        reviews_by_id[str(q.get("id"))]
+        for q in eval_prompts
+        if str(q.get("id")) in reviews_by_id
+    ]
+    total_n = len(lang_prompts) + len(math_prompts)
+    weighted_score = (
+        (float(lang_res["score"]) * len(lang_prompts) + float(math_res["score"]) * len(math_prompts))
+        / total_n
+        if total_n > 0
+        else 1.0
+    )
+    score = round(max(1.0, min(10.0, weighted_score)), 1)
+    re_explanation: str | None = None
+    if score < 7.0:
+        re_explanation = (
+            "Repasemos los puntos clave antes de reintentar: " + " ".join(imprecisions[:3])
+            if imprecisions
+            else f"Repasa la explicacion de {node_title} y vuelve a intentarlo."
+        )
+    prompt_reviews, routing_suggestion = build_prompt_reviews_and_routing(
+        node_title=node_title,
+        eval_prompts=eval_prompts,
+        answers_by_prompt=answers_by_prompt,
+        covered_points=covered_points,
+        score=score,
+        imprecisions=imprecisions,
+        raw_prompt_reviews=ordered_reviews,
+        raw_routing_suggestion=None,
+    )
+    return {
+        "score": score,
+        "covered_points": covered_points,
+        "imprecisions": imprecisions,
+        "re_explanation": re_explanation,
+        "prompt_reviews": prompt_reviews,
+        "routing_suggestion": routing_suggestion,
+        "provider": "deterministic",
+        "model": "deterministic-verifier",
     }
 
 

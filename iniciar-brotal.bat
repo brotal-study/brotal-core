@@ -11,11 +11,17 @@ set "VENV_DIR=%BACKEND_DIR%\.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 set "STARTED_BACKEND="
 set "STARTED_FRONTEND="
+set "BROTAL_VER="
+if exist "%ROOT_DIR%\VERSION" set /p BROTAL_VER=<"%ROOT_DIR%\VERSION"
 
 cd /d "%ROOT_DIR%"
 
 echo ============================================================
-echo   Iniciando Brotal (Local-First · Costo $0)
+if defined BROTAL_VER (
+    echo   Iniciando Brotal v%BROTAL_VER% (Local-First · Costo $0^)
+) else (
+    echo   Iniciando Brotal (Local-First · Costo $0^)
+)
 echo ============================================================
 echo.
 echo [1/4] Verificando Python y Node.js...
@@ -118,6 +124,21 @@ exit /b 1
 :node_ok
 echo   OK: Python y Node.js detectados correctamente.
 echo.
+
+REM --- Aviso opcional de actualizacion ANTES de levantar backend/frontend (evita archivos bloqueados) ---
+if "%BROTAL_NO_UPDATE_CHECK%"=="1" goto :after_update_check
+if not exist "%ROOT_DIR%\scripts\update_brotal.py" goto :after_update_check
+%PY_CMD% "%ROOT_DIR%\scripts\update_brotal.py" --root "%ROOT_DIR%" --check-only
+if errorlevel 11 goto :after_update_check
+if not errorlevel 10 goto :after_update_check
+set "RUN_UPD="
+set /p "RUN_UPD=  Quieres actualizar ahora antes de abrir Brotal? [s/N]: "
+if /i "%RUN_UPD%"=="s" "%ROOT_DIR%\actualizar-brotal.bat"
+if /i "%RUN_UPD%"=="si" "%ROOT_DIR%\actualizar-brotal.bat"
+if /i "%RUN_UPD%"=="y" "%ROOT_DIR%\actualizar-brotal.bat"
+echo.
+
+:after_update_check
 
 REM --- Crear entorno virtual e instalar dependencias Python ---
 echo [2/4] Preparando motor de estudio (solo tarda la primera vez)...

@@ -1,29 +1,33 @@
-"""Router del Chat Tutor Transversal por Ramo /api/v1/chat/{course_id} (v1.0).
+"""Router del Chat Tutor Transversal por Ramo /api/v1/chat/{course_id} (v1.0 / multiusuario).
 
 Contrato:
-- GET /api/v1/chat/{course_id}: devuelve historial reciente de chat_messages del ramo.
-- POST /api/v1/chat/{course_id}: recibe {message, node_id?}, usa historia del nodo + chunks FTS5 del ramo +
-  ultimas 10 interacciones de chat_messages, responde con ai_router (o fallback contextual offline) y persiste.
-- DELETE /api/v1/chat/{course_id}: limpia el historial de chat del ramo.
+- GET /api/v1/chat/{course_id}: devuelve historial reciente de chat_messages del usuario en el ramo.
+- POST /api/v1/chat/{course_id}: recibe {message, node_id?}, usa historia del nodo + chunks del ramo
+  (ChunkSearchStore) + ultimas 10 interacciones de chat_messages, responde con ai_router (o fallback
+  contextual offline) y persiste aislado por user_id.
+- DELETE /api/v1/chat/{course_id}: limpia el historial de chat del usuario en el ramo.
 """
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.db.database import get_conn
+from app.cloud.auth import CurrentUserDep
+from app.cloud.quota import QuotaGuardDep
+from app.db.adapter import DbConnection
+from app.db.chunk_store import ChunkSearchStore
+from app.db.database import ensure_user_profile, get_conn
 from app.services import ai_router
 from app.services.ai_router import AiProviderError
 from app.services.pack_manager import resolve_course_row
 
 router = APIRouter(tags=["chat"])
 
-DbConn = Annotated[sqlite3.Connection, Depends(get_conn)]
+DbConn = Annotated[DbConnection, Depends(get_conn)]
 
 
 class SuggestedNode(BaseModel):
@@ -69,21 +73,26 @@ def _strip_emojis(text: str) -> str:
     return _EMOJI_RE.sub("", text).strip()
 
 
-def _load_course_nodes_index(conn: sqlite3.Connection, course_id: str) -> list[dict[str, str | int]]:
+def _load_course_nodes_index(
+    conn: DbConnection,
+    course_id: str,
+    *,
+    user_id: str = "local",
+) -> list[dict[str, str | int]]:
     rows = conn.execute(
         """
         SELECT cn.id,
                cn.title,
                cn.branch,
-               COALESCE( cn.summary, '' ) AS summary,
-               COALESCE( np.mastery_level, 0 ) AS mastery_level
+               COALESCE(cn.summary, '') AS summary,
+               COALESCE(np.mastery_level, 0) AS mastery_level
         FROM course_nodes cn
         LEFT JOIN node_progress np
-          ON np.course_id = cn.course_id AND np.node_id = cn.id
-        WHERE cn.course_id = ?
-        ORDER BY cn.rowid ASC;
+          ON np.user_id = cn.user_id AND np.course_id = cn.course_id AND np.node_id = cn.id
+        WHERE cn.user_id = ? AND cn.course_id = ?
+        ORDER BY cn.position ASC, cn.id ASC;
         """,
-        (course_id,),
+        (user_id, course_id),
     ).fetchall()
     return [
         {
@@ -114,41 +123,25 @@ def _extract_suggested_nodes(
     return suggested
 
 
-def _search_fts_chunks(conn: sqlite3.Connection, course_id: str, course_code: str | None, query: str) -> list[str]:
-    tokens = [w for w in re.split(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ]+", query) if len(w) >= 3][:6]
-    snippets: list[str] = []
-
-    if tokens:
-        fts_query = " OR ".join(f'"{t}"' for t in tokens)
-        try:
-            rows = conn.execute(
-                """
-                SELECT source_file, section_title, content
-                FROM local_chunks_fts
-                WHERE local_chunks_fts MATCH ? AND (course_id = ? OR course_id = ?)
-                LIMIT 3;
-                """,
-                (fts_query, course_id, course_code or course_id),
-            ).fetchall()
-            for r in rows:
-                snippets.append(f"[{r['source_file']} · {r['section_title']}] {r['content'][:600]}")
-        except sqlite3.OperationalError:
-            snippets = []
-
-    if not snippets:
-        rows = conn.execute(
-            """
-            SELECT source_file, section_title, content
-            FROM local_chunks_fts
-            WHERE course_id = ? OR course_id = ?
-            LIMIT 2;
-            """,
-            (course_id, course_code or course_id),
-        ).fetchall()
-        for r in rows:
-            snippets.append(f"[{r['source_file']} · {r['section_title']}] {r['content'][:500]}")
-
-    return snippets
+def _search_fts_chunks(
+    conn: DbConnection,
+    course_id: str,
+    course_code: str | None,
+    query: str,
+    *,
+    user_id: str = "local",
+) -> list[str]:
+    course_keys = [course_id]
+    if course_code:
+        course_keys.append(course_code)
+    records = ChunkSearchStore(conn).search(
+        user_id=user_id,
+        course_keys=course_keys,
+        query=query,
+        limit=3,
+        fallback_limit=2,
+    )
+    return [f"[{r.source_file} · {r.section_title}] {r.content[:600]}" for r in records]
 
 
 def _local_tutor_fallback(
@@ -201,21 +194,22 @@ def _local_tutor_fallback(
 def get_chat_history(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> list[ChatMessageOut]:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_id = course_row["id"]
+    real_id = str(course_row["id"])
     rows = conn.execute(
         """
         SELECT id, course_id, node_id, role, content, created_at
         FROM chat_messages
-        WHERE course_id = ?
+        WHERE user_id = ? AND course_id = ?
         ORDER BY id ASC
         LIMIT 100;
         """,
-        (real_id,),
+        (current_user.id, real_id),
     ).fetchall()
     return [ChatMessageOut(**dict(r)) for r in rows]
 
@@ -225,12 +219,14 @@ def post_chat_message(
     course_id: str,
     body: ChatRequest,
     conn: DbConn,
+    current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> ChatResponse:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_id = course_row["id"]
+    real_id = str(course_row["id"])
     user_text = body.message.strip()
     if not user_text:
         raise HTTPException(status_code=422, detail="Message cannot be empty")
@@ -240,8 +236,12 @@ def post_chat_message(
     node_rubric: list[str] = []
     if body.node_id:
         nrow = conn.execute(
-            "SELECT title, summary, story_script, eval_prompts_json FROM course_nodes WHERE course_id = ? AND id = ?;",
-            (real_id, body.node_id),
+            """
+            SELECT title, summary, story_script, eval_prompts_json
+            FROM course_nodes
+            WHERE user_id = ? AND course_id = ? AND id = ?;
+            """,
+            (current_user.id, real_id, body.node_id),
         ).fetchone()
         if nrow is not None:
             node_title = nrow["title"]
@@ -252,38 +252,35 @@ def post_chat_message(
             except json.JSONDecodeError:
                 node_rubric = []
 
-    fts_snippets = _search_fts_chunks(conn, real_id, course_row["course_code"], user_text)
+    fts_snippets = _search_fts_chunks(
+        conn,
+        real_id,
+        course_row["course_code"],
+        user_text,
+        user_id=current_user.id,
+    )
 
-    # Ultimas 10 interacciones previas
+    # Ultimas 10 interacciones previas del usuario en este ramo
     history_rows = conn.execute(
         """
         SELECT role, content
         FROM chat_messages
-        WHERE course_id = ?
+        WHERE user_id = ? AND course_id = ?
         ORDER BY id DESC
         LIMIT 10;
         """,
-        (real_id,),
+        (current_user.id, real_id),
     ).fetchall()
     recent_history = list(reversed(history_rows))
 
-    # Guardar mensaje del usuario
-    cur_user = conn.execute(
-        """
-        INSERT INTO chat_messages (course_id, node_id, role, content)
-        VALUES (?, ?, 'user', ?);
-        """,
-        (real_id, body.node_id, user_text),
-    )
-    user_msg_id = cur_user.lastrowid
-    user_row = conn.execute("SELECT * FROM chat_messages WHERE id = ?;", (user_msg_id,)).fetchone()
-    assert user_row is not None
-
-    conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1);")
-    prof = conn.execute("SELECT ai_provider FROM user_profile WHERE id = 1;").fetchone()
+    ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
+    prof = conn.execute(
+        "SELECT ai_provider FROM user_profile WHERE user_id = ?;",
+        (current_user.id,),
+    ).fetchone()
     ai_provider = prof["ai_provider"] if prof else "auto"
 
-    course_nodes = _load_course_nodes_index(conn, real_id)
+    course_nodes = _load_course_nodes_index(conn, real_id, user_id=current_user.id)
     nodes_by_id = {str(n["id"]): str(n["title"]) for n in course_nodes}
     nodes_index_lines = [
         f"- [[node:{n['id']}|{n['title']}]] (rama: {n['branch']}, dominio: {n['mastery_level']}/3)"
@@ -325,35 +322,54 @@ def post_chat_message(
         llm_messages.append({"role": h["role"], "content": h["content"]})
     llm_messages.append({"role": "user", "content": user_text})
 
-    try:
-        comp = ai_router.complete_chat(llm_messages, preferred_provider=ai_provider, temperature=0.3)
-        reply_text = _strip_emojis(comp.text)
-        provider_used = comp.provider
-    except AiProviderError:
-        reply_text = _local_tutor_fallback(
-            course_title=course_row["title"],
-            node_id=body.node_id if node_title else None,
-            node_title=node_title,
-            node_story=node_story,
-            node_rubric=node_rubric,
-            fts_snippets=fts_snippets,
-            course_nodes=course_nodes,
-            user_msg=user_text,
-        )
-        provider_used = "local_fallback"
+    # Liberar cualquier transaccion implicita (ensure_user_profile) antes de reservar cuota
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="chat",
+        course_id=real_id,
+        node_id=body.node_id,
+    ) as reservation:
+        try:
+            comp = ai_router.complete_chat(llm_messages, preferred_provider=ai_provider, temperature=0.3)
+            reply_text = _strip_emojis(comp.text)
+            provider_used = comp.provider
+            reservation.note_provider(comp.provider, comp.model)
+        except AiProviderError:
+            reply_text = _local_tutor_fallback(
+                course_title=course_row["title"],
+                node_id=body.node_id if node_title else None,
+                node_title=node_title,
+                node_story=node_story,
+                node_rubric=node_rubric,
+                fts_snippets=fts_snippets,
+                course_nodes=course_nodes,
+                user_msg=user_text,
+            )
+            provider_used = "local_fallback"
 
     suggested_nodes = _extract_suggested_nodes(reply_text, nodes_by_id)
 
-    cur_asst = conn.execute(
+    # Guardar mensajes del usuario y asistente tras validar cuota (compatible SQLite >= 3.35 y PostgreSQL)
+    user_row = conn.execute(
         """
-        INSERT INTO chat_messages (course_id, node_id, role, content)
-        VALUES (?, ?, 'assistant', ?);
+        INSERT INTO chat_messages (user_id, course_id, node_id, role, content)
+        VALUES (?, ?, ?, 'user', ?)
+        RETURNING id, course_id, node_id, role, content, created_at;
         """,
-        (real_id, body.node_id, reply_text),
-    )
-    asst_msg_id = cur_asst.lastrowid
+        (current_user.id, real_id, body.node_id, user_text),
+    ).fetchone()
+    assert user_row is not None
+
+    asst_row = conn.execute(
+        """
+        INSERT INTO chat_messages (user_id, course_id, node_id, role, content)
+        VALUES (?, ?, ?, 'assistant', ?)
+        RETURNING id, course_id, node_id, role, content, created_at;
+        """,
+        (current_user.id, real_id, body.node_id, reply_text),
+    ).fetchone()
     conn.commit()
-    asst_row = conn.execute("SELECT * FROM chat_messages WHERE id = ?;", (asst_msg_id,)).fetchone()
     assert asst_row is not None
 
     return ChatResponse(
@@ -368,12 +384,16 @@ def post_chat_message(
 def delete_chat_history(
     course_id: str,
     conn: DbConn,
+    current_user: CurrentUserDep,
 ) -> dict[str, str | int]:
-    course_row = resolve_course_row(conn, course_id)
+    course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
 
-    real_id = course_row["id"]
-    cur = conn.execute("DELETE FROM chat_messages WHERE course_id = ?;", (real_id,))
+    real_id = str(course_row["id"])
+    cur = conn.execute(
+        "DELETE FROM chat_messages WHERE user_id = ? AND course_id = ?;",
+        (current_user.id, real_id),
+    )
     conn.commit()
     return {"course_id": real_id, "deleted": cur.rowcount}

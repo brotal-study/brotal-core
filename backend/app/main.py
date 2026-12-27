@@ -4,35 +4,63 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import REPO_ROOT
-from app.db.database import init_db
-from app.routers import chat, courses, profile, registry, settings, study
+from app.cloud.quota import QuotaExceededError, ServiceBudgetPausedError
+from app.config import CORS_ORIGINS, REPO_ROOT, get_app_version
+from app.db.database import close_db_pool, init_db
+from app.routers import (
+    billing,
+    chat,
+    courses,
+    jobs,
+    profile,
+    quota,
+    registry,
+    settings,
+    study,
+    system,
+)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
-    yield
+    try:
+        yield
+    finally:
+        close_db_pool()
 
 
-app = FastAPI(title="Brotal API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Brotal API", version=get_app_version(), lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(QuotaExceededError)
+async def handle_quota_exceeded(_request: Request, exc: QuotaExceededError) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": exc.to_dict()},
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+@app.exception_handler(ServiceBudgetPausedError)
+async def handle_service_budget_paused(_request: Request, exc: ServiceBudgetPausedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": exc.to_dict()},
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
 
 
 @app.get("/health", tags=["system"])
@@ -40,6 +68,11 @@ def health() -> dict[str, str]:
     return {"status": "ok", "version": app.version}
 
 
+app.include_router(system.router, prefix="/api")
+app.include_router(system.capabilities_router, prefix="/api/v1")
+app.include_router(quota.router, prefix="/api/v1")
+app.include_router(billing.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
 app.include_router(profile.router, prefix="/api/v1")
 app.include_router(settings.router, prefix="/api/v1")
 app.include_router(registry.router, prefix="/api/v1")

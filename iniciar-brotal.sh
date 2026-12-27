@@ -34,8 +34,13 @@ fail() {
   exit 1
 }
 
+APP_VERSION="1.0.0"
+if [ -f "$ROOT_DIR/VERSION" ]; then
+  APP_VERSION="$(head -n 1 "$ROOT_DIR/VERSION" | tr -d '[:space:]')"
+fi
+
 echo "============================================================"
-echo "  Iniciando Brotal (Local-First · Costo \$0)"
+echo "  Iniciando Brotal v${APP_VERSION} (Local-First · Costo \$0)"
 echo "============================================================"
 echo "[1/3] Verificando Python y Node.js..."
 
@@ -79,6 +84,30 @@ if ! [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
 fi
 
 echo "  OK: $(python3 --version 2>&1) y Node $(node -v 2>&1)"
+
+# Aviso ligero de actualizacion ANTES de levantar backend/frontend (cache 24h, silencioso offline)
+HAS_NO_OPEN=0
+for arg in "$@"; do
+  if [ "$arg" = "--no-open" ]; then
+    HAS_NO_OPEN=1
+  fi
+done
+
+if [ "${BROTAL_NO_UPDATE_CHECK:-0}" != "1" ] && [ -f "$ROOT_DIR/scripts/update_brotal.py" ]; then
+  set +e
+  python3 "$ROOT_DIR/scripts/update_brotal.py" --root "$ROOT_DIR" --check-only
+  UPD_CHECK=$?
+  set -e
+  if [ "$UPD_CHECK" -eq 10 ] && [ -t 0 ] && [ "$HAS_NO_OPEN" -eq 0 ]; then
+    read -r -p "  Quieres actualizar ahora antes de abrir Brotal? [s/N]: " RUN_UPD || RUN_UPD=""
+    case "$RUN_UPD" in
+      s|S|si|SI|Si|y|Y|yes|YES)
+        exec bash "$ROOT_DIR/actualizar-brotal.sh"
+        ;;
+    esac
+  fi
+fi
+
 echo "[2/3] Preparando entorno (la primera vez puede tardar 1-2 minutos)..."
 echo "[3/3] Levantando Brotal y abriendo el navegador..."
 echo "      (Cuando termines de estudiar, presiona Ctrl+C o cierra esta ventana)"

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -19,10 +19,12 @@ import {
   Upload,
   X,
 } from 'lucide-react'
+import { ApiError, CloudLimitError } from '../../api/client'
 import {
   getCourseFiles,
   ingestLocalFiles,
   type IngestEngineType,
+  type IngestJobProgress,
   type IngestLocalResponse,
   type IngestMode,
 } from '../../api/curriculum'
@@ -39,6 +41,10 @@ interface Props {
   onIngested?: (res: IngestLocalResponse) => void
 }
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError'
+}
+
 export default function IngestModal({
   open,
   onClose,
@@ -49,8 +55,19 @@ export default function IngestModal({
 }: Props) {
   const navigate = useNavigate()
   const location = useLocation()
-  const { installedPacks, setStatus, setActiveCourse, hydrate } = useAppStore()
+  const {
+    capabilities,
+    quota,
+    openUpgradeModal,
+    installedPacks,
+    setStatus,
+    setActiveCourse,
+    hydrate,
+  } = useAppStore()
   const { tree: currentTree, load: loadStudyTree } = useStudyStore()
+
+  const isCloud = capabilities.mode === 'cloud'
+  const isPlus = quota?.plan === 'plus'
 
   const [code, setCode] = useState(defaultCode)
   const [title, setTitle] = useState(defaultTitle)
@@ -61,8 +78,11 @@ export default function IngestModal({
   const [existingFilesCount, setExistingFilesCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
+  const [asyncJob, setAsyncJob] = useState<IngestJobProgress | null>(null)
   const [err, setErr] = useState<string | null>(null)
+  const [isUploadLimitErr, setIsUploadLimitErr] = useState(false)
   const [result, setResult] = useState<IngestLocalResponse | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
 
   const targetCode = (code.trim() || defaultCode).toUpperCase()
   const hasTreeNodes = Boolean(
@@ -80,7 +100,7 @@ export default function IngestModal({
     effectiveMode === 'replace' && (files.length >= 6 || totalSelectedBytes > 4 * 1024 * 1024)
 
   const ingestProgress = useTimedProgress(
-    busy,
+    busy && asyncJob === null,
     showLargeBatchTip
       ? [
           { atPct: 0, label: 'Extrayendo texto y secciones de tus archivos...' },
@@ -105,10 +125,23 @@ export default function IngestModal({
       setFiles([])
       setMode('append')
       setEngineType('auto')
+      setAsyncJob(null)
       setErr(null)
+      setIsUploadLimitErr(false)
       setResult(null)
+    } else if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
     }
   }, [open, defaultCode, defaultTitle])
+
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    },
+    [],
+  )
 
   useEffect(() => {
     if (!open || !targetCode) {
@@ -143,17 +176,28 @@ export default function IngestModal({
   if (!open) return null
 
   const activeStep = elapsedSec < 2 ? 1 : elapsedSec < 4 ? 2 : 3
+  const displayedPct = asyncJob ? asyncJob.progress_pct : ingestProgress.pct
+  const displayedLabel = asyncJob
+    ? asyncJob.stage_label || (asyncJob.status === 'queued' ? 'En cola para procesamiento...' : 'Procesando tus apuntes...')
+    : ingestProgress.label
+
+  const handleClose = () => {
+    if (busy) return
+    onClose()
+  }
 
   const onFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(e.target.files ?? [])
     if (selected.length > 0) {
       setFiles((prev) => [...prev, ...selected])
       setErr(null)
+      setIsUploadLimitErr(false)
     }
   }
 
   const removeFile = (idx: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== idx))
+    setIsUploadLimitErr(false)
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -162,26 +206,57 @@ export default function IngestModal({
       setErr('Selecciona al menos un archivo (.pdf, .pptx, .docx, .md o .txt).')
       return
     }
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+
     setBusy(true)
+    setAsyncJob(null)
     setErr(null)
+    setIsUploadLimitErr(false)
     try {
-      const res = await ingestLocalFiles({
-        course_code: code.trim() || defaultCode || 'LOCAL101',
-        title: title.trim() || defaultTitle || 'Ramo Local',
-        career_id: careerId,
-        world_metaphor: metaphor.trim() || undefined,
-        mode: effectiveMode,
-        engine_type: engineType,
-        files,
-      })
+      const res = await ingestLocalFiles(
+        {
+          course_code: code.trim() || defaultCode || 'LOCAL101',
+          title: title.trim() || defaultTitle || 'Ramo Local',
+          career_id: careerId,
+          world_metaphor: metaphor.trim() || undefined,
+          mode: effectiveMode,
+          engine_type: engineType,
+          files,
+        },
+        {
+          signal: ctrl.signal,
+          onJobProgress: (job) => {
+            if (!ctrl.signal.aborted) {
+              setAsyncJob(job)
+            }
+          },
+        },
+      )
+      if (ctrl.signal.aborted) return
       setResult(res)
       setStatus(res.course_code, 'active')
       await hydrate()
       onIngested?.(res)
     } catch (exc) {
-      setErr(exc instanceof Error ? exc.message : 'Error al procesar los archivos.')
+      if (isAbortError(exc) || ctrl.signal.aborted) return
+      if (exc instanceof CloudLimitError) {
+        setErr(exc.message)
+      } else if (exc instanceof ApiError) {
+        setErr(exc.message)
+        if (exc.status === 413) {
+          setIsUploadLimitErr(true)
+        }
+      } else {
+        setErr(exc instanceof Error ? exc.message : 'Error al procesar los archivos.')
+      }
     } finally {
-      setBusy(false)
+      if (abortRef.current === ctrl) {
+        abortRef.current = null
+        setBusy(false)
+        setAsyncJob(null)
+      }
     }
   }
 
@@ -193,6 +268,7 @@ export default function IngestModal({
     setResult(null)
     setFiles([])
     setErr(null)
+    setIsUploadLimitErr(false)
     onClose()
     if (location.pathname === targetPath) {
       await loadStudyTree(targetKey)
@@ -202,10 +278,10 @@ export default function IngestModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={handleClose}>
       <div
         role="dialog"
-        aria-label="Crear árbol desde apuntes locales"
+        aria-label={isCloud ? 'Crear árbol desde tus apuntes' : 'Crear árbol desde apuntes locales'}
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900"
       >
@@ -213,17 +289,22 @@ export default function IngestModal({
           <div className="flex items-center gap-2">
             <FilePlus2 size={18} className="text-slate-600 dark:text-slate-300" />
             <div>
-              <h2 className="text-base font-semibold">Ingesta Local de Apuntes (BYOF)</h2>
+              <h2 className="text-base font-semibold">
+                {isCloud ? 'Subir Apuntes del Ramo' : 'Ingesta Local de Apuntes (BYOF)'}
+              </h2>
               <p className="text-xs text-slate-500">
-                Extrae secciones a SQLite FTS5 y genera un árbol de 6 a 16 nodos conversados.
+                {isCloud
+                  ? 'Procesa tus archivos y genera un árbol de 6 a 16 nodos conversados.'
+                  : 'Extrae secciones a SQLite FTS5 y genera un árbol de 6 a 16 nodos conversados.'}
               </p>
             </div>
           </div>
           <button
             type="button"
+            disabled={busy}
             aria-label="Cerrar"
-            onClick={onClose}
-            className="rounded p-1 hover:bg-slate-200 dark:hover:bg-slate-800"
+            onClick={handleClose}
+            className="rounded p-1 hover:bg-slate-200 disabled:opacity-40 dark:hover:bg-slate-800"
           >
             <X size={18} />
           </button>
@@ -234,8 +315,17 @@ export default function IngestModal({
             <div className="flex items-start gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
               <ShieldAlert size={15} className="mt-0.5 shrink-0" />
               <span>
-                Tus archivos originales se procesan en local y <strong>nunca</strong> se incluyen ni se exportan en un
-                Course Pack comunitario.
+                {isCloud ? (
+                  <>
+                    Tus archivos originales son privados para generar tu árbol y <strong>nunca</strong> se
+                    publican ni comparten con otros estudiantes.
+                  </>
+                ) : (
+                  <>
+                    Tus archivos originales se procesan en local y <strong>nunca</strong> se incluyen ni se
+                    exportan en un Course Pack comunitario.
+                  </>
+                )}
               </span>
             </div>
 
@@ -422,13 +512,24 @@ export default function IngestModal({
             )}
 
             <div className="flex flex-col gap-2">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                Archivos de apuntes (.pdf, .pptx, .docx, .md, .txt)
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Archivos de apuntes (.pdf, .pptx, .docx, .md, .txt)
+                </span>
+                {isCloud && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isPlus ? 'Límite Plus: 25 MB / 150 pág.' : 'Límite Free: 5 MB / 30 pág.'}
+                  </span>
+                )}
+              </div>
               <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-dashed border-slate-400 p-4 text-center text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/50">
                 <Upload size={18} className="text-slate-500" />
                 <span className="font-medium">Seleccionar archivos de tu equipo</span>
-                <span className="text-[11px] text-slate-500">Sin PyTorch · Extracción instantánea por página/slide</span>
+                <span className="text-[11px] text-slate-500">
+                  {isCloud
+                    ? 'Extracción automática por página o diapositiva'
+                    : 'Sin PyTorch · Extracción instantánea por página/slide'}
+                </span>
                 <input
                   type="file"
                   multiple
@@ -449,8 +550,9 @@ export default function IngestModal({
                       </span>
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => removeFile(i)}
-                        className="text-slate-400 hover:text-rose-600"
+                        className="text-slate-400 hover:text-rose-600 disabled:opacity-40"
                         aria-label={`Quitar ${f.name}`}
                       >
                         <Trash2 size={13} />
@@ -481,35 +583,62 @@ export default function IngestModal({
 
             {busy && (
               <div className="flex flex-col gap-2">
-                <ProgressBar
-                  pct={ingestProgress.pct}
-                  label={ingestProgress.label}
-                  elapsedSec={elapsedSec}
-                />
-                <ol className="space-y-1 rounded-md border border-indigo-200/70 bg-indigo-50/40 px-3 py-2 text-[11px] text-indigo-950 dark:border-indigo-800/60 dark:bg-indigo-950/25 dark:text-indigo-200">
-                  <li className={activeStep >= 1 ? 'font-semibold' : 'opacity-60'}>
-                    1. Extrayendo texto de {files.length} archivo(s)
-                  </li>
-                  <li className={activeStep >= 2 ? 'font-semibold' : 'opacity-60'}>
-                    2. Indexando secciones en SQLite FTS5
-                  </li>
-                  <li className={activeStep >= 3 ? 'font-semibold' : 'opacity-60'}>
-                    {showLargeBatchTip
-                      ? '3. Sintetizando bloques con IA (Multi-Pasada) y ensamblando el árbol...'
-                      : '3. Generando árbol y exámenes con IA...'}
-                  </li>
-                </ol>
+                <ProgressBar pct={displayedPct} label={displayedLabel} elapsedSec={elapsedSec} />
+                {asyncJob ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-200/70 bg-indigo-50/40 px-3 py-2 text-[11px] text-indigo-950 dark:border-indigo-800/60 dark:bg-indigo-950/25 dark:text-indigo-200"
+                  >
+                    <span className="font-medium">
+                      {asyncJob.status === 'queued'
+                        ? 'En cola de procesamiento en segundo plano...'
+                        : 'Procesamiento en segundo plano en curso...'}
+                    </span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {Math.max(0, Math.min(100, Math.round(asyncJob.progress_pct)))}%
+                    </span>
+                  </div>
+                ) : (
+                  <ol className="space-y-1 rounded-md border border-indigo-200/70 bg-indigo-50/40 px-3 py-2 text-[11px] text-indigo-950 dark:border-indigo-800/60 dark:bg-indigo-950/25 dark:text-indigo-200">
+                    <li className={activeStep >= 1 ? 'font-semibold' : 'opacity-60'}>
+                      1. Extrayendo texto de {files.length} archivo(s)
+                    </li>
+                    <li className={activeStep >= 2 ? 'font-semibold' : 'opacity-60'}>
+                      2. Indexando secciones en SQLite FTS5
+                    </li>
+                    <li className={activeStep >= 3 ? 'font-semibold' : 'opacity-60'}>
+                      {showLargeBatchTip
+                        ? '3. Sintetizando bloques con IA (Multi-Pasada) y ensamblando el árbol...'
+                        : '3. Generando árbol y exámenes con IA...'}
+                    </li>
+                  </ol>
+                )}
               </div>
             )}
 
-            {err && <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{err}</p>}
+            {err && (
+              <div className="flex flex-col gap-1.5 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                <p className="font-medium">{err}</p>
+                {isCloud && isUploadLimitErr && !isPlus && (
+                  <button
+                    type="button"
+                    onClick={openUpgradeModal}
+                    className="inline-flex w-fit items-center gap-1 font-semibold text-indigo-700 underline hover:text-indigo-600 dark:text-indigo-300 dark:hover:text-indigo-200"
+                  >
+                    <Sparkles size={12} />
+                    <span>Ver Plan Plus (hasta 25 MB / 150 páginas)</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
               <button
                 type="button"
                 disabled={busy}
-                onClick={onClose}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                onClick={handleClose}
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
               >
                 Cancelar
               </button>
@@ -533,8 +662,8 @@ export default function IngestModal({
               <div>
                 <div className="text-sm font-semibold">
                   {result.mode === 'append'
-                    ? `Se agregaron ${result.added_nodes ?? 0} nodos nuevos · ${result.node_count} nodos en total (${result.chunks_indexed} secciones en FTS5)`
-                    : `Árbol generado: ${result.node_count} nodos (${result.chunks_indexed} secciones en FTS5)`}
+                    ? `Se agregaron ${result.added_nodes ?? 0} nodos nuevos · ${result.node_count} nodos en total (${result.chunks_indexed} ${isCloud ? 'secciones indexadas' : 'secciones en FTS5'})`
+                    : `Árbol generado: ${result.node_count} nodos (${result.chunks_indexed} ${isCloud ? 'secciones indexadas' : 'secciones en FTS5'})`}
                 </div>
                 <p className="mt-0.5">
                   Motor activado:{' '}

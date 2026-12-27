@@ -587,6 +587,8 @@ export default function StoryTab({
     setRegenerating(true)
     try {
       await onRegenerateStory()
+    } catch {
+      // Si hay limite de cuota/presupuesto, el modal global informa al usuario sin perder la historia actual
     } finally {
       setRegenerating(false)
     }

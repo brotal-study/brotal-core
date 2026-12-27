@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { CloudLimitError } from '../../api/client'
 import {
   clearChatHistory,
   getChatHistory,
@@ -230,8 +231,12 @@ export default function ChatDrawer({
         }))
       }
       setProvider(res.provider)
-    } catch {
-      setErr('No se pudo enviar el mensaje al tutor.')
+    } catch (exc) {
+      setErr(
+        exc instanceof CloudLimitError
+          ? exc.message
+          : 'No se pudo enviar el mensaje al tutor.',
+      )
       setInput(text)
     } finally {
       setBusy(false)

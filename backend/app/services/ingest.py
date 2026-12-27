@@ -16,14 +16,24 @@ import io
 import json
 import logging
 import re
-import sqlite3
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from app.cloud.cache import (
+    INGEST_PIPELINE_VERSION,
+    compute_ingest_cache_key,
+    get_ai_artifact_cache,
+    put_ai_artifact_cache,
+)
+from app.cloud.quota import get_active_quota_context
+from app.config import is_cloud_mode, provider_models
+from app.db.adapter import DbConnection, DbRowLike
+from app.db.chunk_store import ChunkSearchStore
 from app.schemas.pack import CoursePack, PackMetadata
 from app.services import ai_router
 from app.services.ai_router import (
@@ -976,8 +986,10 @@ def _normalize_nodes_latex(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _infer_existing_course_language(
-    conn: sqlite3.Connection,
-    existing_row: sqlite3.Row,
+    conn: DbConnection,
+    existing_row: DbRowLike,
+    *,
+    user_id: str = "local",
 ) -> str | None:
     """Infiere el lenguaje dominante real de un ramo existente antes de caer al fallback Java."""
     row_keys = set(existing_row.keys())
@@ -997,8 +1009,8 @@ def _infer_existing_course_language(
             pass
 
     node_rows = conn.execute(
-        "SELECT eval_prompts_json, story_script FROM course_nodes WHERE course_id = ?;",
-        (existing_row["id"],),
+        "SELECT eval_prompts_json, story_script FROM course_nodes WHERE user_id = ? AND course_id = ?;",
+        (user_id, existing_row["id"]),
     ).fetchall()
     lang_counts: Counter[str] = Counter()
     fence_counts: Counter[str] = Counter()
@@ -2106,48 +2118,42 @@ def extract_chunks_from_bytes(filename: str, data: bytes) -> list[ExtractedChunk
     return chunks
 
 
-def index_chunks_in_fts(conn: sqlite3.Connection, course_id: str, chunks: list[ExtractedChunk]) -> int:
-    """Reemplaza e indexa los chunks del ramo en local_chunks_fts."""
-    _, keys = _resolve_fts_course_keys(conn, course_id)
-    placeholders = ",".join("?" for _ in keys)
-    conn.execute(f"DELETE FROM local_chunks_fts WHERE course_id IN ({placeholders});", tuple(keys))
-    for ch in chunks:
-        conn.execute(
-            """
-            INSERT INTO local_chunks_fts (course_id, source_file, section_title, content)
-            VALUES (?, ?, ?, ?);
-            """,
-            (course_id, ch.source_file, ch.section_title, ch.content),
-        )
+def index_chunks_in_fts(
+    conn: DbConnection,
+    course_id: str,
+    chunks: list[ExtractedChunk],
+    *,
+    user_id: str = "local",
+) -> int:
+    """Reemplaza e indexa los chunks del ramo en ChunkSearchStore (FTS5 en SQLite / tsvector en Postgres)."""
+    _, keys = _resolve_fts_course_keys(conn, course_id, user_id=user_id)
+    count = ChunkSearchStore(conn).replace_chunks(
+        user_id=user_id,
+        course_id=course_id,
+        course_keys=keys,
+        chunks=chunks,
+    )
     conn.commit()
-    return len(chunks)
+    return count
 
 
-def append_chunks_in_fts(conn: sqlite3.Connection, course_id: str, chunks: list[ExtractedChunk]) -> int:
-    """Agrega chunks nuevos a local_chunks_fts conservando intactos los archivos previos (reemplaza solo si coincide filename)."""
-    _, keys = _resolve_fts_course_keys(conn, course_id)
-    key_placeholders = ",".join("?" for _ in keys)
-    uploaded_files = sorted({ch.source_file for ch in chunks})
-    if uploaded_files:
-        file_placeholders = ",".join("?" for _ in uploaded_files)
-        conn.execute(
-            f"DELETE FROM local_chunks_fts WHERE course_id IN ({key_placeholders}) AND source_file IN ({file_placeholders});",
-            (*keys, *uploaded_files),
-        )
-    for ch in chunks:
-        conn.execute(
-            """
-            INSERT INTO local_chunks_fts (course_id, source_file, section_title, content)
-            VALUES (?, ?, ?, ?);
-            """,
-            (course_id, ch.source_file, ch.section_title, ch.content),
-        )
+def append_chunks_in_fts(
+    conn: DbConnection,
+    course_id: str,
+    chunks: list[ExtractedChunk],
+    *,
+    user_id: str = "local",
+) -> int:
+    """Agrega chunks nuevos en ChunkSearchStore conservando archivos previos (reemplaza solo si coincide filename)."""
+    _, keys = _resolve_fts_course_keys(conn, course_id, user_id=user_id)
+    total = ChunkSearchStore(conn).append_chunks(
+        user_id=user_id,
+        course_id=course_id,
+        course_keys=keys,
+        chunks=chunks,
+    )
     conn.commit()
-    row = conn.execute(
-        f"SELECT COUNT(*) AS total FROM local_chunks_fts WHERE course_id IN ({key_placeholders});",
-        tuple(keys),
-    ).fetchone()
-    return int(row["total"]) if row else len(chunks)
+    return total
 
 
 def _strip_bullet_lists(story: str) -> str:
@@ -4336,21 +4342,10 @@ def _generate_append_nodes_with_ai(
         return (fallback, "local_fallback")
 
 
-def ingest_local_files(
-    conn: sqlite3.Connection,
-    *,
-    course_code: str,
-    title: str,
-    career_id: str | None,
-    world_metaphor: str | None,
+def extract_all_chunks(
     files: list[tuple[str, bytes]],
-    preferred_provider: str = "auto",
-    mode: Literal["append", "replace"] = "replace",
-    explanation_style: str = "narrative",
-    question_style: str = "direct",
-    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"] = "auto",
-) -> dict[str, Any]:
-    """Procesa 1..N archivos locales, indexa en FTS5 y reemplaza o agrega nodos al ramo ('replace' | 'append')."""
+) -> tuple[list[ExtractedChunk], list[dict[str, Any]], list[dict[str, str]]]:
+    """Extrae chunks de 1..N archivos y devuelve `(all_chunks, processed_files, skipped_files)`."""
     if not files:
         raise ValueError("Debes subir al menos 1 archivo (.pdf, .pptx, .docx, .md o .txt).")
 
@@ -4379,44 +4374,101 @@ def ingest_local_files(
         names = ", ".join(s["filename"] for s in skipped_files)
         raise ValueError(f"Ninguno de los archivos contiene texto extraible ({names}).")
 
+    return all_chunks, processed_files, skipped_files
+
+
+def resolve_effective_engine_and_language(
+    course_code: str,
+    title: str,
+    chunks: list[ExtractedChunk],
+    *,
+    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"] = "auto",
+) -> tuple[Literal["concept_tree", "code_lab", "language_studio", "math_lab"], str]:
+    """Resuelve `(effective_engine, effective_lang)` combinando deteccion automatica y override."""
+    clean_code = course_code.strip().upper() or "LOCAL101"
+    clean_title = title.strip() or clean_code
+    detected_engine, detected_lang = detect_engine_type(clean_code, clean_title, chunks)
+    if engine_type == "language_studio":
+        return "language_studio", "en"
+    if engine_type == "math_lab":
+        return "math_lab", (detected_lang if detected_lang in _CODE_LANGUAGES else "text")
+    if engine_type == "code_lab":
+        return "code_lab", (detected_lang if detected_lang in _CODE_LANGUAGES else "java")
+    if engine_type == "concept_tree":
+        return "concept_tree", "text"
+    if detected_engine == "language_studio":
+        return "language_studio", "en"
+    if detected_engine == "math_lab":
+        return "math_lab", detected_lang
+    if detected_engine == "code_lab":
+        return "code_lab", detected_lang
+    return "concept_tree", "text"
+
+
+def _emit_progress(
+    progress_cb: Callable[[int, str], None] | None,
+    pct: int,
+    label: str,
+) -> None:
+    if progress_cb is not None:
+        try:
+            progress_cb(pct, label)
+        except Exception:
+            logger.debug("Progress callback failed", exc_info=True)
+
+
+def ingest_local_files(
+    conn: DbConnection,
+    *,
+    course_code: str,
+    title: str,
+    career_id: str | None,
+    world_metaphor: str | None,
+    files: list[tuple[str, bytes]],
+    preferred_provider: str = "auto",
+    mode: Literal["append", "replace"] = "replace",
+    explanation_style: str = "narrative",
+    question_style: str = "direct",
+    engine_type: Literal["auto", "concept_tree", "code_lab", "language_studio", "math_lab"] = "auto",
+    user_id: str = "local",
+    use_artifact_cache: bool | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
+    preextracted: tuple[list[ExtractedChunk], list[dict[str, Any]], list[dict[str, str]]] | None = None,
+) -> dict[str, Any]:
+    """Procesa 1..N archivos locales, indexa en FTS5 y reemplaza o agrega nodos al ramo ('replace' | 'append')."""
+    _emit_progress(progress_cb, 15, "Extrayendo texto de los archivos...")
+    if preextracted is not None:
+        all_chunks, processed_files, skipped_files = preextracted
+    else:
+        all_chunks, processed_files, skipped_files = extract_all_chunks(files)
+
     clean_code = course_code.strip().upper() or "LOCAL101"
     clean_title = title.strip() or clean_code
     slug = re.sub(r"[^a-z0-9]+", "-", clean_code.lower()).strip("-") or "course"
     course_id = f"local-{slug}"
 
-    detected_engine, detected_lang = detect_engine_type(clean_code, clean_title, all_chunks)
-    if engine_type == "language_studio":
-        effective_engine: Literal["concept_tree", "code_lab", "language_studio", "math_lab"] = "language_studio"
-        effective_lang = "en"
-    elif engine_type == "math_lab":
-        effective_engine = "math_lab"
-        effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "text"
-    elif engine_type == "code_lab":
-        effective_engine = "code_lab"
-        effective_lang = detected_lang if detected_lang in _CODE_LANGUAGES else "java"
-    elif engine_type == "concept_tree":
-        effective_engine = "concept_tree"
-        effective_lang = "text"
-    else:
-        if detected_engine == "language_studio":
-            effective_engine = "language_studio"
-            effective_lang = "en"
-        elif detected_engine == "math_lab":
-            effective_engine = "math_lab"
-            effective_lang = detected_lang
-        elif detected_engine == "code_lab":
-            effective_engine = "code_lab"
-            effective_lang = detected_lang
-        else:
-            effective_engine = "concept_tree"
-            effective_lang = "text"
+    _detected_engine, detected_lang = detect_engine_type(clean_code, clean_title, all_chunks)
+    effective_engine, effective_lang = resolve_effective_engine_and_language(
+        clean_code,
+        clean_title,
+        all_chunks,
+        engine_type=engine_type,
+    )
+    cache_enabled = is_cloud_mode() if use_artifact_cache is None else bool(use_artifact_cache)
 
-    existing_row = resolve_course_row(conn, clean_code) or resolve_course_row(conn, course_id)
-    existing_node_rows: list[sqlite3.Row] = []
+    existing_row = resolve_course_row(conn, clean_code, user_id=user_id) or resolve_course_row(
+        conn, course_id, user_id=user_id
+    )
+    existing_node_rows: list[DbRowLike] = []
     if existing_row is not None:
         existing_node_rows = conn.execute(
-            "SELECT id, title, block_label, branch, summary, story_script FROM course_nodes WHERE course_id = ? ORDER BY rowid ASC;",
-            (existing_row["id"],),
+            """
+            SELECT id, title, block_label, branch, summary, story_script
+            FROM course_nodes
+            WHERE user_id = ? AND course_id = ?
+            ORDER BY position ASC, id ASC;
+            """,
+            (user_id, existing_row["id"]),
         ).fetchall()
 
     use_large_context = bool(ai_router.configured_providers().get("gemini")) and preferred_provider in ("auto", "gemini")
@@ -4430,7 +4482,7 @@ def ingest_local_files(
             max_chars=single_pass_chars,
         )
         real_course_id = str(existing_row["id"])
-        existing_lang = _infer_existing_course_language(conn, existing_row)
+        existing_lang = _infer_existing_course_language(conn, existing_row, user_id=user_id)
         if engine_type == "auto":
             if existing_row["engine_type"] == "language_studio":
                 effective_engine = "language_studio"
@@ -4488,6 +4540,7 @@ def ingest_local_files(
             for r in existing_node_rows
         }
         append_warnings: list[str] = []
+        _emit_progress(progress_cb, 45, "Generando nodos incrementales con IA...")
         new_nodes, provider_used = _generate_append_nodes_with_ai(
             course_code=clean_code,
             course_title=clean_title,
@@ -4503,17 +4556,22 @@ def ingest_local_files(
             existing_node_stories=existing_node_stories,
             warnings_out=append_warnings,
         )
+        _emit_progress(progress_cb, 80, "Guardando nodos nuevos e indice de busqueda...")
         new_nodes = _normalize_nodes_latex(new_nodes)
-        added_count = append_nodes_to_course(conn, real_course_id, new_nodes)
+        added_count = append_nodes_to_course(conn, real_course_id, new_nodes, user_id=user_id)
         conn.execute(
-            "UPDATE courses SET engine_type = ?, dominant_language = COALESCE(dominant_language, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-            (effective_engine, effective_lang, real_course_id),
+            """
+            UPDATE courses
+            SET engine_type = ?, dominant_language = COALESCE(dominant_language, ?), updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ? AND id = ?;
+            """,
+            (effective_engine, effective_lang, user_id, real_course_id),
         )
         conn.commit()
-        chunks_indexed = append_chunks_in_fts(conn, real_course_id, all_chunks)
+        chunks_indexed = append_chunks_in_fts(conn, real_course_id, all_chunks, user_id=user_id)
         total_nodes_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM course_nodes WHERE course_id = ?;",
-            (real_course_id,),
+            "SELECT COUNT(*) AS cnt FROM course_nodes WHERE user_id = ? AND course_id = ?;",
+            (user_id, real_course_id),
         ).fetchone()
         total_node_count = int(total_nodes_row["cnt"]) if total_nodes_row else (len(existing_node_rows) + added_count)
         append_fallback_used = provider_used == "local_fallback"
@@ -4544,65 +4602,106 @@ def ingest_local_files(
             "fallback_used": append_fallback_used,
             "fallback_batches": [1] if append_fallback_used else [],
             "warnings": append_warnings,
+            "cache_hit": False,
         }
 
     metaphor = (world_metaphor or "").strip() or f"Laboratorio central de {clean_title}"
 
-    total_all_chars = sum(len(c.content) for c in all_chunks)
-    exceeds_single_pass = len(all_chunks) > single_pass_chunks or total_all_chars > single_pass_chars
-    batches = (
-        _group_chunks_into_batches(
-            all_chunks,
-            batch_max_chunks=55,
-            batch_max_chars=34000,
-            max_batches=6,
-        )
-        if exceeds_single_pass
-        else []
+    content_cache_key = compute_ingest_cache_key(
+        all_chunks,
+        engine_type=effective_engine,
+        dominant_language=effective_lang,
+        pipeline_version=INGEST_PIPELINE_VERSION,
+    )
+    cache_hit = False
+    cache_model = ""
+    ingest_warnings: list[str] = []
+
+    cached_artifact = (
+        get_ai_artifact_cache(conn, content_cache_key, artifact_type="ingest_tree", increment_hit=True)
+        if cache_enabled
+        else None
+    )
+    cached_nodes = (
+        cached_artifact.payload.get("nodes")
+        if (cached_artifact is not None and isinstance(cached_artifact.payload.get("nodes"), list))
+        else None
     )
 
-    ingest_warnings: list[str] = []
-    if len(batches) >= 2:
-        nodes, provider_used, coverage_stats = _generate_multipass_nodes_with_ai(
-            course_code=clean_code,
-            course_title=clean_title,
-            world_metaphor=metaphor,
-            batches=batches,
-            preferred_provider=preferred_provider,
-            explanation_style=explanation_style,
-            question_style=question_style,
-            engine_type=effective_engine,
-            default_language=effective_lang,
-        )
-        multi_pass = True
-        batches_processed = len(batches)
-        fallback_batches = list(coverage_stats.get("fallback_batches") or [])
-        fallback_used = bool(coverage_stats.get("fallback_used") or provider_used in ("local_fallback", "partial_fallback"))
-        ingest_warnings = list(coverage_stats.get("warnings") or [])
-    else:
-        digest_text, coverage_stats = _sample_chunks_with_stats(
+    if cached_artifact is not None and cached_nodes:
+        _emit_progress(progress_cb, 55, "Contenido encontrado en cache compartida (0 cuota)...")
+        _, coverage_stats = _sample_chunks_with_stats(
             all_chunks,
             max_chunks=single_pass_chunks,
             max_chars=single_pass_chars,
         )
-        nodes, provider_used = _generate_nodes_with_ai(
-            course_code=clean_code,
-            course_title=clean_title,
-            world_metaphor=metaphor,
-            chunks=all_chunks,
-            preferred_provider=preferred_provider,
-            explanation_style=explanation_style,
-            question_style=question_style,
-            engine_type=effective_engine,
-            default_language=effective_lang,
-            digest_text=digest_text,
-            warnings_out=ingest_warnings,
+        nodes = [dict(n) for n in cached_nodes if isinstance(n, dict)]
+        provider_used = "cache"
+        cache_hit = True
+        cache_model = cached_artifact.model
+        multi_pass = bool(cached_artifact.payload.get("multi_pass", False))
+        batches_processed = int(cached_artifact.payload.get("batches_processed", 1))
+        fallback_used = False
+        fallback_batches: list[int] = []
+    else:
+        total_all_chars = sum(len(c.content) for c in all_chunks)
+        exceeds_single_pass = len(all_chunks) > single_pass_chunks or total_all_chars > single_pass_chars
+        batches = (
+            _group_chunks_into_batches(
+                all_chunks,
+                batch_max_chunks=55,
+                batch_max_chars=34000,
+                max_batches=6,
+            )
+            if exceeds_single_pass
+            else []
         )
-        multi_pass = False
-        batches_processed = 1
-        fallback_used = provider_used == "local_fallback"
-        fallback_batches = [1] if fallback_used else []
 
+        _emit_progress(progress_cb, 45, "Construyendo arbol de estudio con IA...")
+        if len(batches) >= 2:
+            nodes, provider_used, coverage_stats = _generate_multipass_nodes_with_ai(
+                course_code=clean_code,
+                course_title=clean_title,
+                world_metaphor=metaphor,
+                batches=batches,
+                preferred_provider=preferred_provider,
+                explanation_style=explanation_style,
+                question_style=question_style,
+                engine_type=effective_engine,
+                default_language=effective_lang,
+            )
+            multi_pass = True
+            batches_processed = len(batches)
+            fallback_batches = list(coverage_stats.get("fallback_batches") or [])
+            fallback_used = bool(
+                coverage_stats.get("fallback_used") or provider_used in ("local_fallback", "partial_fallback")
+            )
+            ingest_warnings = list(coverage_stats.get("warnings") or [])
+        else:
+            digest_text, coverage_stats = _sample_chunks_with_stats(
+                all_chunks,
+                max_chunks=single_pass_chunks,
+                max_chars=single_pass_chars,
+            )
+            nodes, provider_used = _generate_nodes_with_ai(
+                course_code=clean_code,
+                course_title=clean_title,
+                world_metaphor=metaphor,
+                chunks=all_chunks,
+                preferred_provider=preferred_provider,
+                explanation_style=explanation_style,
+                question_style=question_style,
+                engine_type=effective_engine,
+                default_language=effective_lang,
+                digest_text=digest_text,
+                warnings_out=ingest_warnings,
+            )
+            multi_pass = False
+            batches_processed = 1
+            fallback_used = provider_used == "local_fallback"
+            fallback_batches = [1] if fallback_used else []
+
+    _emit_progress(progress_cb, 82, "Guardando arbol de estudio e indice de busqueda...")
     nodes = _normalize_nodes_latex(nodes)
     year_now = datetime.now(UTC).year
     pack_obj = CoursePack(
@@ -4625,15 +4724,48 @@ def ingest_local_files(
         nodes=nodes,
     )
 
-    installed_id = install_pack(conn, pack_obj.model_dump(), reset_existing=True)
+    if (
+        cache_enabled
+        and not cache_hit
+        and not fallback_used
+        and provider_used not in ("", "none", "cache", "local_fallback", "partial_fallback")
+        and pack_obj.nodes
+    ):
+        quota_ctx = get_active_quota_context()
+        model_used = (
+            quota_ctx.calls[-1].model
+            if (quota_ctx is not None and quota_ctx.calls and quota_ctx.calls[-1].model)
+            else provider_models().get(provider_used, "")
+        )
+        put_ai_artifact_cache(
+            conn,
+            cache_key=content_cache_key,
+            artifact_type="ingest_tree",
+            payload={
+                "nodes": [n.model_dump() for n in pack_obj.nodes],
+                "engine_type": effective_engine,
+                "dominant_language": effective_lang,
+                "pipeline_version": INGEST_PIPELINE_VERSION,
+                "multi_pass": multi_pass,
+                "batches_processed": batches_processed,
+                "source_provider": provider_used,
+            },
+            model=model_used,
+        )
+
+    installed_id = install_pack(conn, pack_obj.model_dump(), reset_existing=True, user_id=user_id)
     # Marcar source_type='local' conservando status='active', engine_type y dominant_language
     conn.execute(
-        "UPDATE courses SET source_type = 'local', status = 'active', engine_type = ?, dominant_language = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
-        (effective_engine, effective_lang, installed_id),
+        """
+        UPDATE courses
+        SET source_type = 'local', status = 'active', engine_type = ?, dominant_language = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND id = ?;
+        """,
+        (effective_engine, effective_lang, user_id, installed_id),
     )
-    chunks_indexed = index_chunks_in_fts(conn, installed_id, all_chunks)
+    chunks_indexed = index_chunks_in_fts(conn, installed_id, all_chunks, user_id=user_id)
 
-    return {
+    result_payload: dict[str, Any] = {
         "course_id": installed_id,
         "course_code": clean_code,
         "title": clean_title,
@@ -4659,11 +4791,20 @@ def ingest_local_files(
         "fallback_used": fallback_used,
         "fallback_batches": fallback_batches,
         "warnings": ingest_warnings,
+        "cache_hit": cache_hit,
     }
+    if cache_model:
+        result_payload["cache_model"] = cache_model
+    return result_payload
 
 
-def _resolve_fts_course_keys(conn: sqlite3.Connection, course_id_or_code: str) -> tuple[str, list[str]]:
-    row = resolve_course_row(conn, course_id_or_code)
+def _resolve_fts_course_keys(
+    conn: DbConnection,
+    course_id_or_code: str,
+    *,
+    user_id: str = "local",
+) -> tuple[str, list[str]]:
+    row = resolve_course_row(conn, course_id_or_code, user_id=user_id)
     keys: set[str] = {course_id_or_code}
     clean_slug = re.sub(r"[^a-z0-9]+", "-", course_id_or_code.strip().lower()).strip("-")
     if clean_slug:
@@ -4681,51 +4822,38 @@ def _resolve_fts_course_keys(conn: sqlite3.Connection, course_id_or_code: str) -
     return real_id, sorted(k for k in keys if k)
 
 
-def list_course_files(conn: sqlite3.Connection, course_id_or_code: str) -> dict[str, Any]:
-    """Lista los archivos unicos indexados en local_chunks_fts para un ramo (por id o course_code)."""
-    real_id, keys = _resolve_fts_course_keys(conn, course_id_or_code)
-    placeholders = ",".join("?" for _ in keys)
-    rows = conn.execute(
-        f"""
-        SELECT source_file AS filename,
-               COUNT(*) AS sections,
-               COALESCE(SUM(LENGTH(content)), 0) AS chars
-        FROM local_chunks_fts
-        WHERE course_id IN ({placeholders})
-        GROUP BY source_file
-        ORDER BY MIN(rowid) ASC;
-        """,
-        tuple(keys),
-    ).fetchall()
-    files = [
-        {
-            "filename": str(r["filename"]),
-            "sections": int(r["sections"]),
-            "chars": int(r["chars"]),
-        }
-        for r in rows
-    ]
+def list_course_files(
+    conn: DbConnection,
+    course_id_or_code: str,
+    *,
+    user_id: str = "local",
+) -> dict[str, Any]:
+    """Lista los archivos unicos indexados en ChunkSearchStore para un ramo del usuario."""
+    real_id, keys = _resolve_fts_course_keys(conn, course_id_or_code, user_id=user_id)
+    files = ChunkSearchStore(conn).list_files(user_id=user_id, course_keys=keys)
     return {"course_id": real_id, "files": files}
 
 
 def delete_course_file(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     course_id_or_code: str,
     filename: str,
+    *,
+    user_id: str = "local",
 ) -> dict[str, Any]:
-    """Elimina los chunks de un archivo en local_chunks_fts y devuelve cuantos archivos quedan."""
-    real_id, keys = _resolve_fts_course_keys(conn, course_id_or_code)
-    placeholders = ",".join("?" for _ in keys)
-    cur = conn.execute(
-        f"DELETE FROM local_chunks_fts WHERE course_id IN ({placeholders}) AND source_file = ?;",
-        (*keys, filename),
+    """Elimina los chunks de un archivo del usuario en ChunkSearchStore y devuelve cuantos quedan."""
+    real_id, keys = _resolve_fts_course_keys(conn, course_id_or_code, user_id=user_id)
+    deleted_chunks = ChunkSearchStore(conn).delete_file(
+        user_id=user_id,
+        course_keys=keys,
+        filename=filename,
     )
     conn.commit()
-    remaining_info = list_course_files(conn, course_id_or_code)
+    remaining_info = list_course_files(conn, course_id_or_code, user_id=user_id)
     return {
         "course_id": real_id,
         "deleted_file": filename,
-        "deleted_chunks": cur.rowcount,
+        "deleted_chunks": deleted_chunks,
         "remaining_files": len(remaining_info["files"]),
         "files": remaining_info["files"],
     }

@@ -2,13 +2,15 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
-  BookOpen,
   CheckCircle2,
   Compass,
+  ExternalLink,
+  Heart,
   Info,
   ListChecks,
   MousePointerClick,
 } from 'lucide-react'
+import { SUPPORT_URL } from '../cloud/config'
 import CourseCard from '../components/curriculum/CourseCard'
 import CourseModal from '../components/curriculum/CourseModal'
 import { categoryColor, missingPrereqs, progress, statusOf } from '../lib/curriculum'
@@ -28,6 +30,7 @@ const FILTERS: { id: CourseFilter; label: string }[] = [
 export default function CurriculumPage() {
   const navigate = useNavigate()
   const {
+    capabilities,
     profile,
     career,
     packs,
@@ -41,7 +44,10 @@ export default function CurriculumPage() {
     approveUpTo,
     manualCourses,
     loadCareer,
+    systemVersion,
   } = useAppStore()
+  const isLocal = capabilities.mode === 'local'
+  const displayVersion = systemVersion?.current_version || capabilities.version
   const [filter, setFilter] = useState<CourseFilter>('all')
   const [openId, setOpenId] = useState<string | null>(null)
   const [quickApprove, setQuickApprove] = useState(false)
@@ -65,11 +71,6 @@ export default function CurriculumPage() {
   const categories = career?.categories ?? DEFAULT_CATEGORIES
   const prog = progress(courses, statuses)
   const open = courses.find((c) => c.id === openId) ?? null
-
-  const activeCourses = useMemo(
-    () => courses.filter((c) => statusOf(statuses, c.id) === 'active'),
-    [courses, statuses],
-  )
 
   const visible = courses.filter((c) => {
     if (filter === 'active') return statusOf(statuses, c.id) === 'active'
@@ -126,8 +127,8 @@ export default function CurriculumPage() {
         Alpha
       </span>
       <span>
-        v1.2 · Modo activo: Malla Ing. Informática + tus propios apuntes; pronto podrás crear tus propias carreras y
-        cursos.
+        {displayVersion ? `v${displayVersion} · ` : ''}Modo activo: Malla Ing.
+        Informática + tus propios apuntes; pronto podrás crear tus propias carreras y cursos.
       </span>
     </div>
   )
@@ -211,32 +212,6 @@ export default function CurriculumPage() {
           />
         </div>
       </section>
-
-      {activeCourses.length > 0 && (
-        <section
-          aria-label="Tus ramos en curso"
-          className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs dark:border-indigo-800/70 dark:bg-indigo-950/35"
-        >
-          <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-900 dark:text-indigo-200">
-            <BookOpen size={14} />
-            Tus ramos en curso:
-          </span>
-          {activeCourses.map((ac) => (
-            <button
-              key={ac.id}
-              type="button"
-              onClick={() => goToStudy(ac.id)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-xs font-medium text-indigo-900 shadow-2xs hover:bg-indigo-100 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-100 dark:hover:bg-indigo-900/60"
-            >
-              <span className="font-mono text-[11px]">{ac.code}</span>
-              <span className="max-w-44 truncate">{ac.name}</span>
-              <span className="inline-flex items-center gap-0.5 font-semibold text-indigo-600 dark:text-indigo-400">
-                Estudiar <ArrowRight size={12} />
-              </span>
-            </button>
-          ))}
-        </section>
-      )}
 
       <div className="flex flex-wrap items-center gap-2">
         {FILTERS.map((f) => (
@@ -366,6 +341,22 @@ export default function CurriculumPage() {
           pack={packs[open.code]}
           onClose={() => setOpenId(null)}
         />
+      )}
+
+      {isLocal && (
+        <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <span>Brotal Core · Software libre (AGPLv3) ejecutándose en modo local sin límites.</span>
+          <a
+            href={SUPPORT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 font-medium text-slate-600 underline hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+          >
+            <Heart size={12} className="shrink-0" />
+            <span>Apoya el desarrollo open-source de Brotal</span>
+            <ExternalLink size={11} className="shrink-0" />
+          </a>
+        </footer>
       )}
     </main>
   )
