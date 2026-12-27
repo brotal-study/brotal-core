@@ -42,6 +42,14 @@ DEFAULT_CLOUD_MAX_STT_SECONDS = 45
 DEFAULT_CLOUD_DEGRADED_GROQ_MODEL = "llama-3.1-8b-instant"
 DEFAULT_CLOUD_DEGRADED_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
+DEFAULT_CLOUD_FREE_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+DEFAULT_CLOUD_PLUS_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+DEFAULT_CLOUD_FREE_MAX_PAGES = 30
+DEFAULT_CLOUD_PLUS_MAX_PAGES = 150
+
+DEFAULT_R2_BUCKET = "brotal-tts-cache"
+DEFAULT_R2_REGION = "auto"
+
 
 def version_file_path() -> Path:
     return REPO_ROOT / "VERSION"
@@ -333,6 +341,69 @@ def get_cloud_degraded_groq_model() -> str:
 def get_cloud_degraded_gemini_model() -> str:
     """Devuelve el modelo Gemini economico usado cuando el circuit breaker entra en modo degradado."""
     return get_secret("CLOUD_DEGRADED_GEMINI_MODEL", DEFAULT_CLOUD_DEGRADED_GEMINI_MODEL)
+
+
+def get_cloud_max_upload_bytes(plan: str = "free") -> int:
+    """Devuelve el limite maximo en bytes para subidas BYOF en modo cloud segun plan efectivo."""
+    is_plus = (plan or "").strip().lower() == "plus"
+    env_key = "CLOUD_PLUS_MAX_UPLOAD_BYTES" if is_plus else "CLOUD_FREE_MAX_UPLOAD_BYTES"
+    default_val = DEFAULT_CLOUD_PLUS_MAX_UPLOAD_BYTES if is_plus else DEFAULT_CLOUD_FREE_MAX_UPLOAD_BYTES
+    raw = get_secret(env_key, "")
+    if not raw:
+        return default_val
+    try:
+        return max(1024, int(raw))
+    except ValueError:
+        return default_val
+
+
+def get_cloud_max_pages(plan: str = "free") -> int:
+    """Devuelve el limite maximo de paginas/diapositivas para subidas BYOF en cloud segun plan."""
+    is_plus = (plan or "").strip().lower() == "plus"
+    env_key = "CLOUD_PLUS_MAX_PAGES" if is_plus else "CLOUD_FREE_MAX_PAGES"
+    default_val = DEFAULT_CLOUD_PLUS_MAX_PAGES if is_plus else DEFAULT_CLOUD_FREE_MAX_PAGES
+    raw = get_secret(env_key, "")
+    if not raw:
+        return default_val
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default_val
+
+
+def get_r2_endpoint() -> str:
+    """Devuelve R2_ENDPOINT (URL S3-compatible de Cloudflare R2) si esta configurado."""
+    return get_secret("R2_ENDPOINT", "").rstrip("/")
+
+
+def get_r2_bucket() -> str:
+    """Devuelve el nombre del bucket Cloudflare R2 para cache compartida de TTS."""
+    return get_secret("R2_BUCKET", "") or get_secret("R2_BUCKET_NAME", DEFAULT_R2_BUCKET)
+
+
+def get_r2_access_key_id() -> str:
+    """Devuelve R2_ACCESS_KEY_ID para autenticacion S3-compatible en Cloudflare R2."""
+    return get_secret("R2_ACCESS_KEY_ID", "")
+
+
+def get_r2_secret_access_key() -> str:
+    """Devuelve R2_SECRET_ACCESS_KEY para autenticacion S3-compatible en Cloudflare R2."""
+    return get_secret("R2_SECRET_ACCESS_KEY", "")
+
+
+def get_r2_public_url() -> str:
+    """Devuelve R2_PUBLIC_URL (opcional) para servir audios publicos cacheados."""
+    return get_secret("R2_PUBLIC_URL", "").rstrip("/")
+
+
+def get_r2_region() -> str:
+    """Devuelve R2_REGION (default 'auto' recomendado por Cloudflare R2)."""
+    return get_secret("R2_REGION", DEFAULT_R2_REGION) or DEFAULT_R2_REGION
+
+
+def get_cloud_tts_fallback_dir() -> str:
+    """Devuelve CLOUD_TTS_FALLBACK_DIR (opcional; vacio usa directorio temporal del sistema)."""
+    return get_secret("CLOUD_TTS_FALLBACK_DIR", "")
 
 
 APP_MODE: Literal["local", "cloud"] = get_app_mode()

@@ -222,3 +222,85 @@ CREATE TABLE IF NOT EXISTS weekly_quota (
 );
 
 CREATE INDEX IF NOT EXISTS idx_weekly_quota_week ON weekly_quota (week_start_date);
+
+-- 14. Catalogo compartido de Course Packs curados/comunitarios (Fase 3)
+CREATE TABLE IF NOT EXISTS catalog_courses (
+  id                TEXT PRIMARY KEY,
+  career_id         TEXT,
+  course_code       TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  language          TEXT NOT NULL DEFAULT 'es',
+  engine_type       TEXT NOT NULL DEFAULT 'concept_tree',
+  pack_version      TEXT NOT NULL DEFAULT '1.0.0',
+  created_year      INTEGER,
+  updated_year      INTEGER,
+  pack_metadata_json TEXT,
+  pack_hash         TEXT NOT NULL DEFAULT '',
+  curated           INTEGER NOT NULL DEFAULT 1 CHECK (curated IN (0, 1)),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_courses_code ON catalog_courses (course_code);
+
+-- 15. Nodos compartidos de Course Packs del catalogo (separados del estado privado del estudiante) (Fase 3)
+CREATE TABLE IF NOT EXISTS catalog_nodes (
+  course_id         TEXT NOT NULL,
+  id                TEXT NOT NULL,
+  position          INTEGER NOT NULL DEFAULT 0,
+  parent_ids_json   TEXT NOT NULL DEFAULT '[]',
+  branch            TEXT NOT NULL DEFAULT 'theory' CHECK (branch IN ('theory', 'practice')),
+  block_label       TEXT,
+  title             TEXT NOT NULL,
+  summary           TEXT,
+  story_script      TEXT,
+  eval_prompts_json TEXT NOT NULL DEFAULT '[]',
+  storyboard_json   TEXT,
+  story_hash        TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (course_id, id),
+  FOREIGN KEY (course_id) REFERENCES catalog_courses(id) ON DELETE CASCADE
+);
+
+-- 16. Artefactos base compartidos de packs (storyboard y cinema_reel) (Fase 3)
+CREATE TABLE IF NOT EXISTS catalog_artifacts (
+  course_id         TEXT NOT NULL,
+  node_id           TEXT NOT NULL,
+  artifact_type     TEXT NOT NULL CHECK (artifact_type IN ('storyboard', 'cinema_reel')),
+  variant           TEXT NOT NULL DEFAULT '',
+  payload_json      TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT 'local_fallback',
+  model             TEXT NOT NULL DEFAULT '',
+  hit_count         INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (course_id, node_id, artifact_type),
+  FOREIGN KEY (course_id, node_id) REFERENCES catalog_nodes(course_id, id) ON DELETE CASCADE
+);
+
+-- 17. Cache global deduplicada por content_hash (solo JSON educativo, sin PDF ni user_id) (Fase 3)
+CREATE TABLE IF NOT EXISTS ai_artifact_cache (
+  cache_key         TEXT PRIMARY KEY,
+  artifact_type     TEXT NOT NULL,
+  payload_json      TEXT NOT NULL,
+  model             TEXT NOT NULL DEFAULT '',
+  hit_count         INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_artifact_cache_type ON ai_artifact_cache (artifact_type);
+
+-- 18. Cola persistente de trabajos de ingesta asincrona aislados por user_id (Fase 3)
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+  id                TEXT PRIMARY KEY,
+  user_id           TEXT NOT NULL DEFAULT 'local',
+  course_id         TEXT,
+  status            TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+  progress_pct      INTEGER NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
+  stage_label       TEXT NOT NULL DEFAULT '',
+  result_json       TEXT,
+  error_message     TEXT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_user_created ON ingest_jobs (user_id, created_at);

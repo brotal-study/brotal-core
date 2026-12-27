@@ -11,12 +11,22 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.cloud.auth import CurrentUserDep
+from app.cloud.cache import (
+    catalog_node_matches_story,
+    get_catalog_artifact,
+    put_catalog_artifact,
+)
 from app.cloud.quota import QuotaGuardDep, QuotaReservation
-from app.config import get_cloud_max_stt_bytes, get_cloud_max_stt_seconds
+from app.config import (
+    get_cloud_max_stt_bytes,
+    get_cloud_max_stt_seconds,
+    is_cloud_mode,
+    provider_models,
+)
 from app.db.adapter import DbConnection, DbRowLike
 from app.db.database import _connect, ensure_user_profile, get_conn
 from app.schemas.pack import EvalPrompt, PackNode
@@ -76,10 +86,12 @@ from app.services.tts import (
     TtsSynthesisError,
     cinema_act_audio_path,
     clear_node_tts_cache,
+    get_cinema_act_audio_bytes,
     get_node_tts_timings_data,
+    has_cinema_act_audio,
     synthesize_cinema_act_audios,
-    synthesize_node_tts,
-    synthesize_phrase_tts,
+    synthesize_node_tts_media,
+    synthesize_phrase_tts_media,
 )
 
 router = APIRouter(tags=["study"])
@@ -873,6 +885,37 @@ def _build_and_persist_storyboard(
     return response
 
 
+def _is_catalog_eligible_pack_node(
+    conn: DbConnection,
+    course_row: DbRowLike,
+    node_row: DbRowLike,
+) -> bool:
+    """Retorna True si el nodo pertenece a un CoursePack en Cloud y su historia coincide con el catalogo base."""
+    if not is_cloud_mode():
+        return False
+    if str(course_row["source_type"] or "") != "pack":
+        return False
+    return catalog_node_matches_story(
+        conn,
+        str(course_row["id"]),
+        str(node_row["id"]),
+        str(node_row["story_script"] or ""),
+    )
+
+
+def _is_cacheable_ai_provider(provider: str | None) -> bool:
+    cleaned = (provider or "").strip().lower()
+    return bool(cleaned) and cleaned not in ("none", "local_fallback", "deterministic", "cache")
+
+
+def _reservation_model_name(reservation: QuotaReservation | None, provider: str) -> str:
+    if reservation is not None and reservation.ctx.calls:
+        last_model = reservation.ctx.calls[-1].model
+        if last_model:
+            return last_model
+    return provider_models().get((provider or "").strip().lower(), "")
+
+
 @router.get("/study/{course_id}/{node_id}/storyboard", response_model=NodeStoryboardResponse)
 def get_node_storyboard(
     course_id: str,
@@ -898,10 +941,43 @@ def post_node_storyboard(
 ) -> NodeStoryboardResponse:
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     real_course_id = str(course_row["id"])
+    catalog_eligible = _is_catalog_eligible_pack_node(conn, course_row, node_row)
+
     if not force:
         cached = _read_cached_storyboard(conn, real_course_id, node_id, user_id=current_user.id)
         if cached is not None:
+            if quota_guard.enabled:
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="storyboard",
+                    provider="user_cache",
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
             return cached
+
+        if catalog_eligible:
+            cat_art = get_catalog_artifact(conn, real_course_id, node_id, "storyboard", increment_hit=True)
+            if cat_art is not None:
+                response = _build_and_persist_storyboard(
+                    conn,
+                    user_id=current_user.id,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                    data=cat_art.payload,
+                    provider=cat_art.provider,
+                )
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="storyboard",
+                    provider="catalog_cache",
+                    model=cat_art.model,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
+                return response
 
     preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
     conn.commit()
@@ -920,7 +996,9 @@ def post_node_storyboard(
             preferred_provider=preferred_provider,
         )
         reservation.note_provider(provider)
-    return _build_and_persist_storyboard(
+        model_used = _reservation_model_name(reservation, provider)
+
+    response = _build_and_persist_storyboard(
         conn,
         user_id=current_user.id,
         course_id=real_course_id,
@@ -928,6 +1006,21 @@ def post_node_storyboard(
         data=data,
         provider=provider,
     )
+    if catalog_eligible and _is_cacheable_ai_provider(provider) and (
+        not force or get_catalog_artifact(conn, real_course_id, node_id, "storyboard", increment_hit=False) is None
+    ):
+        stored = response.model_dump(exclude={"course_id", "node_id", "provider", "updated_at"})
+        put_catalog_artifact(
+            conn,
+            course_id=real_course_id,
+            node_id=node_id,
+            artifact_type="storyboard",
+            payload=stored,
+            variant=response.variant,
+            provider=provider,
+            model=model_used,
+        )
+    return response
 
 
 def _sse(payload: dict[str, Any]) -> str:
@@ -947,6 +1040,7 @@ def stream_node_storyboard(
     user_id = current_user.id
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
+    catalog_eligible = _is_catalog_eligible_pack_node(conn, course_row, node_row)
     gen_kwargs: dict[str, Any] = {
         "course_title": course_row["title"],
         "node_title": node_row["title"],
@@ -955,7 +1049,38 @@ def stream_node_storyboard(
         "engine_type": course_row["engine_type"] or "code_lab",
         "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
-    cached = None if force else _read_cached_storyboard(conn, real_course_id, node_id, user_id=user_id)
+    cached: NodeStoryboardResponse | None = None
+    if not force:
+        cached = _read_cached_storyboard(conn, real_course_id, node_id, user_id=user_id)
+        if cached is not None and quota_guard.enabled:
+            conn.commit()
+            quota_guard.record_cache_hit(
+                user=current_user,
+                action="storyboard",
+                provider="user_cache",
+                course_id=real_course_id,
+                node_id=node_id,
+            )
+        elif cached is None and catalog_eligible:
+            cat_art = get_catalog_artifact(conn, real_course_id, node_id, "storyboard", increment_hit=True)
+            if cat_art is not None:
+                cached = _build_and_persist_storyboard(
+                    conn,
+                    user_id=user_id,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                    data=cat_art.payload,
+                    provider=cat_art.provider,
+                )
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="storyboard",
+                    provider="catalog_cache",
+                    model=cat_art.model,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
     # Libera cualquier transaccion implicita (ensure_user_profile) antes de reservar cuota o abrir el stream.
     conn.commit()
     reservation: QuotaReservation | None = (
@@ -982,6 +1107,7 @@ def stream_node_storyboard(
             with reservation.activate():
                 data, provider = generate_code_storyboard_with_ai(**gen_kwargs)
                 reservation.note_provider(provider)
+                model_used = _reservation_model_name(reservation, provider)
             reservation.finalize()
             yield _sse({"stage": "validating", "pct": 86, "label": "Validando traza y checkpoints..."})
             # Conexion dedicada: la inyectada por Depends puede cerrarse antes de terminar el stream.
@@ -995,6 +1121,22 @@ def stream_node_storyboard(
                     data=data,
                     provider=provider,
                 )
+                if catalog_eligible and _is_cacheable_ai_provider(provider) and (
+                    not force
+                    or get_catalog_artifact(write_conn, real_course_id, node_id, "storyboard", increment_hit=False)
+                    is None
+                ):
+                    stored = response.model_dump(exclude={"course_id", "node_id", "provider", "updated_at"})
+                    put_catalog_artifact(
+                        write_conn,
+                        course_id=real_course_id,
+                        node_id=node_id,
+                        artifact_type="storyboard",
+                        payload=stored,
+                        variant=response.variant,
+                        provider=provider,
+                        model=model_used,
+                    )
             finally:
                 write_conn.close()
             yield _sse({"stage": "done", "pct": 100, "label": "Animación lista", "storyboard": response.model_dump()})
@@ -1032,8 +1174,7 @@ def _attach_cinema_audio_urls(
         if audio_paths is not None and i < len(audio_paths):
             has_audio = audio_paths[i] is not None
         else:
-            mp3 = cinema_act_audio_path(course_id, narration)
-            has_audio = mp3.is_file() and mp3.stat().st_size > 0
+            has_audio = has_cinema_act_audio(course_id, narration)
         act["audio_url"] = _cinema_audio_url(course_id, node_id, act_idx) if has_audio else None
         updated.append(act)
     return updated
@@ -1154,9 +1295,20 @@ async def post_node_cinema_reel(
 ) -> NodeCinemaReelResponse:
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     real_course_id = str(course_row["id"])
+    catalog_eligible = _is_catalog_eligible_pack_node(conn, course_row, node_row)
+
     if not force:
         cached = _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=current_user.id)
         if cached is not None:
+            if quota_guard.enabled:
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="cinema_reel",
+                    provider="user_cache",
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
             if all(act.audio_url is not None for act in cached.acts):
                 return cached
             audio_paths = await synthesize_cinema_act_audios(
@@ -1177,6 +1329,34 @@ async def post_node_cinema_reel(
             ]
             return cached.model_copy(update={"acts": updated_acts})
 
+        if catalog_eligible:
+            cat_art = get_catalog_artifact(conn, real_course_id, node_id, "cinema_reel", increment_hit=True)
+            if cat_art is not None:
+                raw_acts = cat_art.payload.get("acts") if isinstance(cat_art.payload.get("acts"), list) else []
+                audio_paths = await synthesize_cinema_act_audios(
+                    real_course_id,
+                    [str(act.get("narration_es") or "") for act in raw_acts],
+                )
+                response = _build_and_persist_cinema_reel(
+                    conn,
+                    user_id=current_user.id,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                    data=cat_art.payload,
+                    provider=cat_art.provider,
+                    audio_paths=audio_paths,
+                )
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="cinema_reel",
+                    provider="catalog_cache",
+                    model=cat_art.model,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
+                return response
+
     preferred_provider = _profile_ai_provider(conn, user_id=current_user.id)
     conn.commit()
     with quota_guard.consume(
@@ -1195,12 +1375,14 @@ async def post_node_cinema_reel(
             preferred_provider=preferred_provider,
         )
         reservation.note_provider(provider)
+        model_used = _reservation_model_name(reservation, provider)
+
     raw_acts = data.get("acts") if isinstance(data.get("acts"), list) else []
     audio_paths = await synthesize_cinema_act_audios(
         real_course_id,
         [str(act.get("narration_es") or "") for act in raw_acts],
     )
-    return _build_and_persist_cinema_reel(
+    response = _build_and_persist_cinema_reel(
         conn,
         user_id=current_user.id,
         course_id=real_course_id,
@@ -1209,6 +1391,20 @@ async def post_node_cinema_reel(
         provider=provider,
         audio_paths=audio_paths,
     )
+    if catalog_eligible and _is_cacheable_ai_provider(provider) and (
+        not force or get_catalog_artifact(conn, real_course_id, node_id, "cinema_reel", increment_hit=False) is None
+    ):
+        stored_acts = [a.model_dump(exclude={"audio_url"}) for a in response.acts]
+        put_catalog_artifact(
+            conn,
+            course_id=real_course_id,
+            node_id=node_id,
+            artifact_type="cinema_reel",
+            payload={"title": response.title, "acts": stored_acts},
+            provider=provider,
+            model=model_used,
+        )
+    return response
 
 
 @router.get("/study/{course_id}/{node_id}/cinema-reel/stream")
@@ -1224,6 +1420,7 @@ async def stream_node_cinema_reel(
     user_id = current_user.id
     course_row, node_row = _load_course_and_node(conn, course_id, node_id, user_id=user_id)
     real_course_id = str(course_row["id"])
+    catalog_eligible = _is_catalog_eligible_pack_node(conn, course_row, node_row)
     gen_kwargs: dict[str, Any] = {
         "course_title": course_row["title"],
         "engine_type": course_row["engine_type"] or "concept_tree",
@@ -1232,7 +1429,38 @@ async def stream_node_cinema_reel(
         "story_script": node_row["story_script"] or "",
         "preferred_provider": _profile_ai_provider(conn, user_id=user_id),
     }
-    cached = None if force else _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=user_id)
+    cached: NodeCinemaReelResponse | None = None
+    if not force:
+        cached = _read_cached_cinema_reel(conn, real_course_id, node_id, user_id=user_id)
+        if cached is not None and quota_guard.enabled:
+            conn.commit()
+            quota_guard.record_cache_hit(
+                user=current_user,
+                action="cinema_reel",
+                provider="user_cache",
+                course_id=real_course_id,
+                node_id=node_id,
+            )
+        elif cached is None and catalog_eligible:
+            cat_art = get_catalog_artifact(conn, real_course_id, node_id, "cinema_reel", increment_hit=True)
+            if cat_art is not None:
+                cached = _build_and_persist_cinema_reel(
+                    conn,
+                    user_id=user_id,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                    data=cat_art.payload,
+                    provider=cat_art.provider,
+                )
+                conn.commit()
+                quota_guard.record_cache_hit(
+                    user=current_user,
+                    action="cinema_reel",
+                    provider="catalog_cache",
+                    model=cat_art.model,
+                    course_id=real_course_id,
+                    node_id=node_id,
+                )
     # Libera cualquier transaccion implicita antes de reservar cuota o abrir el stream.
     conn.commit()
     reservation: QuotaReservation | None = (
@@ -1303,6 +1531,7 @@ async def stream_node_cinema_reel(
             with reservation.activate():
                 data, provider = await asyncio.to_thread(generate_cinema_reel_with_ai, **gen_kwargs)
                 reservation.note_provider(provider)
+                model_used = _reservation_model_name(reservation, provider)
             reservation.finalize()
             yield _sse(
                 {
@@ -1327,6 +1556,21 @@ async def stream_node_cinema_reel(
                     provider=provider,
                     audio_paths=audio_paths,
                 )
+                if catalog_eligible and _is_cacheable_ai_provider(provider) and (
+                    not force
+                    or get_catalog_artifact(write_conn, real_course_id, node_id, "cinema_reel", increment_hit=False)
+                    is None
+                ):
+                    stored_acts = [a.model_dump(exclude={"audio_url"}) for a in response.acts]
+                    put_catalog_artifact(
+                        write_conn,
+                        course_id=real_course_id,
+                        node_id=node_id,
+                        artifact_type="cinema_reel",
+                        payload={"title": response.title, "acts": stored_acts},
+                        provider=provider,
+                        model=model_used,
+                    )
             finally:
                 write_conn.close()
             yield _sse(
@@ -1357,14 +1601,14 @@ async def stream_node_cinema_reel(
     )
 
 
-@router.get("/study/{course_id}/{node_id}/cinema-reel/audio/{act_index}")
+@router.get("/study/{course_id}/{node_id}/cinema-reel/audio/{act_index}", response_model=None)
 def get_node_cinema_reel_audio(
     course_id: str,
     node_id: str,
     act_index: int,
     conn: DbConn,
     current_user: CurrentUserDep,
-) -> FileResponse:
+) -> FileResponse | Response:
     course_row, _node_row = _load_course_and_node(conn, course_id, node_id, user_id=current_user.id)
     real_course_id = str(course_row["id"])
     if act_index < 0 or act_index > 4:
@@ -1375,6 +1619,20 @@ def get_node_cinema_reel_audio(
         raise HTTPException(status_code=404, detail="Cinema reel not found")
 
     act = cached.acts[act_index]
+    filename = f"{real_course_id}_{node_id}_act_{act_index}.mp3"
+    if is_cloud_mode():
+        audio_bytes = get_cinema_act_audio_bytes(real_course_id, act.narration_es)
+        if not audio_bytes:
+            raise HTTPException(status_code=404, detail="Cinema act audio not available")
+        return Response(
+            content=audio_bytes,
+            media_type="audio/mpeg",
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "Cache-Control": "public, max-age=86400",
+            },
+        )
+
     mp3_path = cinema_act_audio_path(real_course_id, act.narration_es)
     if not mp3_path.is_file() or mp3_path.stat().st_size <= 0:
         raise HTTPException(status_code=404, detail="Cinema act audio not available")
@@ -1382,19 +1640,20 @@ def get_node_cinema_reel_audio(
     return FileResponse(
         path=mp3_path,
         media_type="audio/mpeg",
-        filename=f"{real_course_id}_{node_id}_act_{act_index}.mp3",
+        filename=filename,
         headers={"Cache-Control": "no-cache"},
     )
 
 
-@router.post("/study/{course_id}/{node_id}/tts")
+@router.post("/study/{course_id}/{node_id}/tts", response_model=None)
 async def post_node_tts(
     course_id: str,
     node_id: str,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     voice: str | None = None,
-) -> FileResponse:
+) -> FileResponse | Response:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
         raise HTTPException(status_code=404, detail=f"Course '{course_id}' not found")
@@ -1412,7 +1671,7 @@ async def post_node_tts(
         raise HTTPException(status_code=400, detail="Node has no story_script")
 
     try:
-        mp3_path = await synthesize_node_tts(
+        tts_res = await synthesize_node_tts_media(
             course_id=real_course_id,
             text=story_script,
             voice=voice,
@@ -1420,10 +1679,30 @@ async def post_node_tts(
     except TtsSynthesisError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=mp3_path,
+    if tts_res.cache_hit and quota_guard.enabled:
+        conn.commit()
+        quota_guard.record_cache_hit(
+            user=current_user,
+            action="tts",
+            provider=tts_res.backend,
+            course_id=real_course_id,
+            node_id=node_id,
+        )
+
+    filename = f"{real_course_id}_{node_id}.mp3"
+    if tts_res.local_path is not None and tts_res.local_path.is_file():
+        return FileResponse(
+            path=tts_res.local_path,
+            media_type="audio/mpeg",
+            filename=filename,
+        )
+    return Response(
+        content=tts_res.audio_bytes,
         media_type="audio/mpeg",
-        filename=f"{real_course_id}_{node_id}.mp3",
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "public, max-age=86400",
+        },
     )
 
 
@@ -1514,13 +1793,14 @@ async def post_study_stt(
     return {"text": transcript, "provider": "groq-whisper"}
 
 
-@router.post("/study/{course_id}/tts-phrase")
+@router.post("/study/{course_id}/tts-phrase", response_model=None)
 async def post_phrase_tts(
     course_id: str,
     req: PhraseTtsRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
-) -> FileResponse:
+    quota_guard: QuotaGuardDep,
+) -> FileResponse | Response:
     cleaned_text = req.text.strip()
     if not cleaned_text:
         raise HTTPException(status_code=422, detail="Text cannot be empty")
@@ -1531,7 +1811,7 @@ async def post_phrase_tts(
     real_course_id = str(course_row["id"]) if course_row is not None else course_id
 
     try:
-        mp3_path = await synthesize_phrase_tts(
+        tts_res = await synthesize_phrase_tts_media(
             course_id=real_course_id,
             text=cleaned_text,
             lang=req.lang,
@@ -1543,10 +1823,29 @@ async def post_phrase_tts(
     except TtsSynthesisError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=mp3_path,
+    if tts_res.cache_hit and quota_guard.enabled:
+        conn.commit()
+        quota_guard.record_cache_hit(
+            user=current_user,
+            action="tts",
+            provider=tts_res.backend,
+            course_id=real_course_id,
+        )
+
+    filename = Path(tts_res.storage_key).name
+    if tts_res.local_path is not None and tts_res.local_path.is_file():
+        return FileResponse(
+            path=tts_res.local_path,
+            media_type="audio/mpeg",
+            filename=filename,
+        )
+    return Response(
+        content=tts_res.audio_bytes,
         media_type="audio/mpeg",
-        filename=mp3_path.name,
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "public, max-age=86400",
+        },
     )
 
 

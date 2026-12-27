@@ -610,6 +610,102 @@ def _migrate_sqlite_weekly_quota(conn: DbConnection) -> None:
         )
 
 
+def _migrate_sqlite_phase3_tables(conn: DbConnection) -> None:
+    """Migra de forma idempotente columnas faltantes en tablas Fase 3 si ya existian en SQLite."""
+    if _table_exists(conn, "catalog_courses"):
+        cols = _table_columns(conn, "catalog_courses")
+        additions: tuple[tuple[str, str], ...] = (
+            ("career_id", "TEXT"),
+            ("language", "TEXT NOT NULL DEFAULT 'es'"),
+            ("engine_type", "TEXT NOT NULL DEFAULT 'concept_tree'"),
+            ("pack_version", "TEXT NOT NULL DEFAULT '1.0.0'"),
+            ("created_year", "INTEGER"),
+            ("updated_year", "INTEGER"),
+            ("pack_metadata_json", "TEXT"),
+            ("pack_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("curated", "INTEGER NOT NULL DEFAULT 1"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE catalog_courses ADD COLUMN {col_name} {col_def};")
+        if "created_at" not in cols:
+            conn.execute("UPDATE catalog_courses SET created_at = CURRENT_TIMESTAMP WHERE created_at = '';")
+        if "updated_at" not in cols:
+            conn.execute("UPDATE catalog_courses SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = '';")
+
+    if _table_exists(conn, "catalog_nodes"):
+        cols = _table_columns(conn, "catalog_nodes")
+        additions = (
+            ("position", "INTEGER NOT NULL DEFAULT 0"),
+            ("parent_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("branch", "TEXT NOT NULL DEFAULT 'theory'"),
+            ("block_label", "TEXT"),
+            ("summary", "TEXT"),
+            ("story_script", "TEXT"),
+            ("eval_prompts_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("storyboard_json", "TEXT"),
+            ("story_hash", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE catalog_nodes ADD COLUMN {col_name} {col_def};")
+
+    if _table_exists(conn, "catalog_artifacts"):
+        cols = _table_columns(conn, "catalog_artifacts")
+        additions = (
+            ("variant", "TEXT NOT NULL DEFAULT ''"),
+            ("provider", "TEXT NOT NULL DEFAULT 'local_fallback'"),
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE catalog_artifacts ADD COLUMN {col_name} {col_def};")
+        if "created_at" not in cols:
+            conn.execute("UPDATE catalog_artifacts SET created_at = CURRENT_TIMESTAMP WHERE created_at = '';")
+        if "updated_at" not in cols:
+            conn.execute("UPDATE catalog_artifacts SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = '';")
+
+    if _table_exists(conn, "ai_artifact_cache"):
+        cols = _table_columns(conn, "ai_artifact_cache")
+        additions = (
+            ("artifact_type", "TEXT NOT NULL DEFAULT 'ingest_tree'"),
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE ai_artifact_cache ADD COLUMN {col_name} {col_def};")
+        if "created_at" not in cols:
+            conn.execute("UPDATE ai_artifact_cache SET created_at = CURRENT_TIMESTAMP WHERE created_at = '';")
+
+    if _table_exists(conn, "ingest_jobs"):
+        cols = _table_columns(conn, "ingest_jobs")
+        additions = (
+            ("user_id", "TEXT NOT NULL DEFAULT 'local'"),
+            ("course_id", "TEXT"),
+            ("status", "TEXT NOT NULL DEFAULT 'queued'"),
+            ("progress_pct", "INTEGER NOT NULL DEFAULT 0"),
+            ("stage_label", "TEXT NOT NULL DEFAULT ''"),
+            ("result_json", "TEXT"),
+            ("error_message", "TEXT"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE ingest_jobs ADD COLUMN {col_name} {col_def};")
+        if "created_at" not in cols:
+            conn.execute("UPDATE ingest_jobs SET created_at = CURRENT_TIMESTAMP WHERE created_at = '';")
+        if "updated_at" not in cols:
+            conn.execute("UPDATE ingest_jobs SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = '';")
+
+
 def _migrate_postgres_quota_tables(conn: DbConnection) -> None:
     """Asegura columnas e indices de usage_events y weekly_quota de forma idempotente en PostgreSQL."""
     conn.execute(
@@ -641,6 +737,74 @@ def _migrate_postgres_quota_tables(conn: DbConnection) -> None:
     )
 
 
+def _migrate_postgres_phase3_tables(conn: DbConnection) -> None:
+    """Asegura columnas de catalog_*, ai_artifact_cache e ingest_jobs de forma idempotente en PostgreSQL."""
+    conn.execute(
+        """
+        ALTER TABLE catalog_courses
+            ADD COLUMN IF NOT EXISTS career_id TEXT,
+            ADD COLUMN IF NOT EXISTS language TEXT NOT NULL DEFAULT 'es',
+            ADD COLUMN IF NOT EXISTS engine_type TEXT NOT NULL DEFAULT 'concept_tree',
+            ADD COLUMN IF NOT EXISTS pack_version TEXT NOT NULL DEFAULT '1.0.0',
+            ADD COLUMN IF NOT EXISTS created_year INTEGER,
+            ADD COLUMN IF NOT EXISTS updated_year INTEGER,
+            ADD COLUMN IF NOT EXISTS pack_metadata_json TEXT,
+            ADD COLUMN IF NOT EXISTS pack_hash TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS curated INTEGER NOT NULL DEFAULT 1,
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+    conn.execute(
+        """
+        ALTER TABLE catalog_nodes
+            ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS parent_ids_json TEXT NOT NULL DEFAULT '[]',
+            ADD COLUMN IF NOT EXISTS branch TEXT NOT NULL DEFAULT 'theory',
+            ADD COLUMN IF NOT EXISTS block_label TEXT,
+            ADD COLUMN IF NOT EXISTS summary TEXT,
+            ADD COLUMN IF NOT EXISTS story_script TEXT,
+            ADD COLUMN IF NOT EXISTS eval_prompts_json TEXT NOT NULL DEFAULT '[]',
+            ADD COLUMN IF NOT EXISTS storyboard_json TEXT,
+            ADD COLUMN IF NOT EXISTS story_hash TEXT NOT NULL DEFAULT '';
+        """
+    )
+    conn.execute(
+        """
+        ALTER TABLE catalog_artifacts
+            ADD COLUMN IF NOT EXISTS variant TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'local_fallback',
+            ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS hit_count INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+    conn.execute(
+        """
+        ALTER TABLE ai_artifact_cache
+            ADD COLUMN IF NOT EXISTS artifact_type TEXT NOT NULL DEFAULT 'ingest_tree',
+            ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS hit_count INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+    conn.execute(
+        """
+        ALTER TABLE ingest_jobs
+            ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'local',
+            ADD COLUMN IF NOT EXISTS course_id TEXT,
+            ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'queued',
+            ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS stage_label TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS result_json TEXT,
+            ADD COLUMN IF NOT EXISTS error_message TEXT,
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+
+
 def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
     """Migra de forma no destructiva e idempotente cualquier tabla SQLite legacy al esquema multiusuario."""
     conn.commit()
@@ -659,6 +823,7 @@ def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
         _migrate_sqlite_local_chunks_fts(conn)
         _migrate_sqlite_usage_events(conn)
         _migrate_sqlite_weekly_quota(conn)
+        _migrate_sqlite_phase3_tables(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -690,6 +855,7 @@ def init_db() -> None:
         if conn.dialect == "postgres":
             conn.executescript(SCHEMA_POSTGRES_PATH.read_text(encoding="utf-8"))
             _migrate_postgres_quota_tables(conn)
+            _migrate_postgres_phase3_tables(conn)
             conn.commit()
             return
 
