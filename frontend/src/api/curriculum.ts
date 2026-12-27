@@ -1,5 +1,5 @@
 // Capa de datos de perfil, malla, ramos y packs conectada a FastAPI (/api/v1/*).
-import { api } from './client'
+import { ApiError, api, apiFetch, notifyQuotaRefresh, readApiErrorMessage } from './client'
 import type { CareerManifest, CareerSummary, CourseStatus, PackSummary } from './types'
 
 export type ExplanationStyle = 'narrative' | 'direct' | 'structured'
@@ -91,9 +91,12 @@ export async function listCareers(): Promise<CareerSummary[]> {
 
 /** GET /api/v1/careers/{id} */
 export async function getCareer(id: string): Promise<CareerDetail | null> {
-  const res = await fetch(`/api/v1/careers/${encodeURIComponent(id)}`)
+  const res = await apiFetch(`/api/v1/careers/${encodeURIComponent(id)}`)
   if (res.status === 404) return null
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
+  if (!res.ok) {
+    const { message, detail } = await readApiErrorMessage(res)
+    throw new ApiError(message, res.status, detail)
+  }
   return (await res.json()) as CareerDetail
 }
 
@@ -241,16 +244,84 @@ export interface IngestLocalResponse {
   warnings?: string[]
 }
 
-/** POST /api/v1/courses/ingest-local (multipart/form-data) */
-export async function ingestLocalFiles(params: {
-  course_code: string
-  title: string
-  career_id?: string | null
-  world_metaphor?: string
-  mode?: IngestMode
-  engine_type?: IngestEngineType
-  files: File[]
-}): Promise<IngestLocalResponse> {
+export type IngestJobStatus = 'queued' | 'running' | 'completed' | 'failed'
+
+export interface IngestJobAccepted {
+  job_id: string
+  id?: string
+  status: IngestJobStatus
+  course_id: string | null
+  progress_pct: number
+  stage_label: string
+  poll_url: string
+}
+
+export interface IngestJobStatusResponse {
+  job_id: string
+  id: string
+  course_id: string | null
+  status: IngestJobStatus
+  progress_pct: number
+  stage_label: string
+  result: IngestLocalResponse | null
+  error_message: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface IngestJobProgress {
+  job_id: string
+  status: IngestJobStatus
+  progress_pct: number
+  stage_label: string
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** GET /api/v1/jobs/{job_id} */
+export async function getIngestJob(
+  jobIdOrPollUrl: string,
+  signal?: AbortSignal,
+): Promise<IngestJobStatusResponse> {
+  const path =
+    jobIdOrPollUrl.startsWith('/') || /^https?:\/\//i.test(jobIdOrPollUrl)
+      ? jobIdOrPollUrl
+      : `/api/v1/jobs/${encodeURIComponent(jobIdOrPollUrl)}`
+  return api<IngestJobStatusResponse>(path, { signal })
+}
+
+/** POST /api/v1/courses/ingest-local (multipart/form-data; soporta 200 local y 202 async en cloud) */
+export async function ingestLocalFiles(
+  params: {
+    course_code: string
+    title: string
+    career_id?: string | null
+    world_metaphor?: string
+    mode?: IngestMode
+    engine_type?: IngestEngineType
+    files: File[]
+  },
+  opts?: {
+    onJobProgress?: (progress: IngestJobProgress) => void
+    signal?: AbortSignal
+    pollIntervalMs?: number
+  },
+): Promise<IngestLocalResponse> {
   const form = new FormData()
   form.append('course_code', params.course_code)
   form.append('title', params.title)
@@ -261,14 +332,56 @@ export async function ingestLocalFiles(params: {
   for (const file of params.files) {
     form.append('files', file)
   }
-  const res = await fetch('/api/v1/courses/ingest-local', {
+  const res = await apiFetch('/api/v1/courses/ingest-local', {
     method: 'POST',
     body: form,
+    signal: opts?.signal,
+    isAiAction: true,
   })
   if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText)
-    throw new Error(`${res.status} ${errText}`)
+    const { message, detail } = await readApiErrorMessage(res)
+    throw new ApiError(message, res.status, detail)
   }
+
+  if (res.status === 202) {
+    const accepted = (await res.json()) as IngestJobAccepted
+    const pollTarget = accepted.poll_url || `/api/v1/jobs/${encodeURIComponent(accepted.job_id)}`
+    const pollIntervalMs = Math.max(400, opts?.pollIntervalMs ?? 1000)
+
+    opts?.onJobProgress?.({
+      job_id: accepted.job_id,
+      status: accepted.status,
+      progress_pct: accepted.progress_pct,
+      stage_label: accepted.stage_label || 'En cola para procesamiento...',
+    })
+
+    while (true) {
+      await sleepWithAbort(pollIntervalMs, opts?.signal)
+      const job = await getIngestJob(pollTarget, opts?.signal)
+      opts?.onJobProgress?.({
+        job_id: job.job_id,
+        status: job.status,
+        progress_pct: job.progress_pct,
+        stage_label: job.stage_label || 'Procesando apuntes...',
+      })
+
+      if (job.status === 'completed') {
+        notifyQuotaRefresh()
+        if (!job.result) {
+          throw new Error('El trabajo finalizó sin devolver el árbol generado.')
+        }
+        return job.result
+      }
+
+      if (job.status === 'failed') {
+        notifyQuotaRefresh()
+        throw new Error(
+          job.error_message?.trim() || 'No se pudo completar el procesamiento de tus apuntes.',
+        )
+      }
+    }
+  }
+
   return (await res.json()) as IngestLocalResponse
 }
 

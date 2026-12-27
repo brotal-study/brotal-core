@@ -1,5 +1,11 @@
 // Capa de datos de estudio (arbol + evaluacion) conectada a FastAPI (/api/v1/*).
-import { api } from './client'
+import {
+  AuthRequiredError,
+  CloudLimitError,
+  api,
+  apiFetch,
+  notifyQuotaRefresh,
+} from './client'
 
 export type Branch = 'theory' | 'practice'
 export type CooldownMode = 'semester' | 'urgency'
@@ -411,7 +417,7 @@ export const inCooldown = (p: NodeProgress, now = Date.now()): boolean =>
 
 /** GET /api/v1/courses/{course_id}/tree -> nodos + node_progress. null si el ramo no tiene Pack. */
 export async function getTree(courseId: string): Promise<CourseTree | null> {
-  const res = await fetch(`/api/v1/courses/${encodeURIComponent(courseId)}/tree`)
+  const res = await apiFetch(`/api/v1/courses/${encodeURIComponent(courseId)}/tree`)
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
   return (await res.json()) as CourseTree
@@ -493,7 +499,7 @@ export async function fetchNodeTtsBlob(
   nodeId: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/tts`,
     { method: 'POST', signal },
   )
@@ -510,7 +516,7 @@ export async function fetchPhraseTtsBlob(
   signal?: AbortSignal,
   voiceRole: TtsVoiceRole = 'default',
 ): Promise<Blob> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/v1/study/${encodeURIComponent(courseId)}/tts-phrase`,
     {
       method: 'POST',
@@ -544,10 +550,11 @@ export async function transcribeStudyAudio(
   form.append('language', opts?.language ?? 'en')
   form.append('prompt_hint', opts?.promptHint ?? '')
 
-  const res = await fetch('/api/v1/study/stt', {
+  const res = await apiFetch('/api/v1/study/stt', {
     method: 'POST',
     body: form,
     signal: opts?.signal,
+    isAiAction: true,
   })
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`
@@ -590,7 +597,7 @@ export async function fetchNodeTtsTimingsData(
 
 /** GET /api/v1/courses/{course_id}/exam-route -> ruta guardada o null si no existe. */
 export async function getExamRoute(courseId: string): Promise<ExamRouteResponse | null> {
-  const res = await fetch(`/api/v1/courses/${encodeURIComponent(courseId)}/exam-route`)
+  const res = await apiFetch(`/api/v1/courses/${encodeURIComponent(courseId)}/exam-route`)
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
   return (await res.json()) as ExamRouteResponse
@@ -691,7 +698,7 @@ export async function getNodeStoryboard(
   nodeId: string,
   signal?: AbortSignal,
 ): Promise<NodeStoryboardResponse | null> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/storyboard`,
     { signal },
   )
@@ -761,7 +768,7 @@ export async function streamNodeStoryboard(
   }
 
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/storyboard/stream?force=${force ? 'true' : 'false'}`,
       {
         headers: { Accept: 'text/event-stream' },
@@ -784,7 +791,10 @@ export async function streamNodeStoryboard(
       buffer = lines.pop() ?? ''
       for (const line of lines) {
         const result = parseSseDataLine(line)
-        if (result) return result
+        if (result) {
+          notifyQuotaRefresh()
+          return result
+        }
       }
     }
 
@@ -792,13 +802,20 @@ export async function streamNodeStoryboard(
     if (buffer.trim()) {
       for (const line of buffer.split('\n')) {
         const result = parseSseDataLine(line)
-        if (result) return result
+        if (result) {
+          notifyQuotaRefresh()
+          return result
+        }
       }
     }
 
     throw new Error('Stream finalizado sin storyboard')
   } catch (err) {
-    if (isAbortError(err, signal)) {
+    if (
+      isAbortError(err, signal) ||
+      err instanceof CloudLimitError ||
+      err instanceof AuthRequiredError
+    ) {
       throw err
     }
     onProgress?.({
@@ -822,7 +839,7 @@ export async function getNodeCinemaReel(
   nodeId: string,
   signal?: AbortSignal,
 ): Promise<NodeCinemaReelResponse | null> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/cinema-reel`,
     { signal },
   )
@@ -887,7 +904,7 @@ export async function streamNodeCinemaReel(
   }
 
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/v1/study/${encodeURIComponent(courseId)}/${encodeURIComponent(nodeId)}/cinema-reel/stream?force=${force ? 'true' : 'false'}`,
       {
         headers: { Accept: 'text/event-stream' },
@@ -910,7 +927,10 @@ export async function streamNodeCinemaReel(
       buffer = lines.pop() ?? ''
       for (const line of lines) {
         const result = parseSseDataLine(line)
-        if (result) return result
+        if (result) {
+          notifyQuotaRefresh()
+          return result
+        }
       }
     }
 
@@ -918,13 +938,20 @@ export async function streamNodeCinemaReel(
     if (buffer.trim()) {
       for (const line of buffer.split('\n')) {
         const result = parseSseDataLine(line)
-        if (result) return result
+        if (result) {
+          notifyQuotaRefresh()
+          return result
+        }
       }
     }
 
     throw new Error('Stream finalizado sin Cinema Reel')
   } catch (err) {
-    if (isAbortError(err, signal)) {
+    if (
+      isAbortError(err, signal) ||
+      err instanceof CloudLimitError ||
+      err instanceof AuthRequiredError
+    ) {
       throw err
     }
     onProgress?.({

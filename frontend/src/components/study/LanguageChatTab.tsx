@@ -42,7 +42,7 @@ import {
   type TtsAccent,
   type TtsVoiceRole,
 } from '../../api/study'
-import { api } from '../../api/client'
+import { CloudLimitError, api } from '../../api/client'
 import { useStudyStore } from '../../store/useStudyStore'
 import { ProgressBar, ProgressRing, useTimedProgress } from '../common/ProgressIndicator'
 
@@ -644,9 +644,13 @@ export default function LanguageChatTab({
       if (autoVoiceRef.current && res.reply_en) {
         void playEnglishText(`msg:${assistantId}`, res.reply_en, true, speakerRole ?? 'default')
       }
-    } catch {
+    } catch (exc) {
       if (ctrl.signal.aborted) return
-      setError('No se pudo enviar tu mensaje. Intenta nuevamente.')
+      setError(
+        exc instanceof CloudLimitError
+          ? exc.message
+          : 'No se pudo enviar tu mensaje. Intenta nuevamente.',
+      )
       setMessages((prev) => prev.filter((m) => m.id !== userMsg.id))
       setInput(text)
       latestInputRef.current = text

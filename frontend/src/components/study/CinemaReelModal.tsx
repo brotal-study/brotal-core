@@ -17,6 +17,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
+import { apiFetch } from '../../api/client'
 import {
   getNodeCinemaReel,
   streamNodeCinemaReel,
@@ -26,6 +27,7 @@ import {
   type CinemaVisualNode,
   type NodeCinemaReelResponse,
 } from '../../api/study'
+import { useAppStore } from '../../store/useAppStore'
 
 export interface CinemaReelModalProps {
   courseId: string
@@ -667,82 +669,117 @@ export default function CinemaReelModal({
     }
 
     let cancelled = false
+    let objectUrl: string | null = null
+    const fetchCtrl = new AbortController()
     setVisualOnlyMode(false)
     const src = buildAudioUrl(currentAct.audio_url, reel.updated_at)
-    const audio = new Audio(src)
-    audio.preload = 'auto'
-    audio.playbackRate = playbackRateRef.current
-    audioRef.current = audio
+    const requiresAuthAudio = useAppStore.getState().capabilities.auth_required
 
-    const applyPendingSeek = () => {
+    const startAudioElement = (audioSrc: string) => {
       if (cancelled) return
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        const realDur = audio.duration
-        setDurations((prev) => {
-          const next = [...prev]
-          next[safeActIdx] = realDur
-          return next
-        })
-        if (targetSeek !== null) {
-          const clamped = clamp(targetSeek, 0, Math.max(0, realDur - 0.05))
-          audio.currentTime = clamped
-          setActTime(clamped)
+      const audio = new Audio(audioSrc)
+      audio.preload = 'auto'
+      audio.playbackRate = playbackRateRef.current
+      audioRef.current = audio
+
+      const applyPendingSeek = () => {
+        if (cancelled) return
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          const realDur = audio.duration
+          setDurations((prev) => {
+            const next = [...prev]
+            next[safeActIdx] = realDur
+            return next
+          })
+          if (targetSeek !== null) {
+            const clamped = clamp(targetSeek, 0, Math.max(0, realDur - 0.05))
+            audio.currentTime = clamped
+            setActTime(clamped)
+          }
+        } else if (targetSeek !== null) {
+          audio.currentTime = Math.max(0, targetSeek)
+          setActTime(Math.max(0, targetSeek))
         }
-      } else if (targetSeek !== null) {
-        audio.currentTime = Math.max(0, targetSeek)
-        setActTime(Math.max(0, targetSeek))
       }
-    }
 
-    audio.onloadedmetadata = applyPendingSeek
-    audio.onended = () => {
-      if (cancelled) return
-      advanceToNextActOrFinish()
-    }
-    audio.onerror = () => {
-      if (cancelled) return
-      audioRef.current = null
-      setVisualOnlyMode(true)
+      audio.onloadedmetadata = applyPendingSeek
+      audio.onended = () => {
+        if (cancelled) return
+        advanceToNextActOrFinish()
+      }
+      audio.onerror = () => {
+        if (cancelled) return
+        audioRef.current = null
+        setVisualOnlyMode(true)
+        if (wantPlay) {
+          setHasEnded(false)
+          setIsPlaying(true)
+        }
+      }
+
+      if (audio.readyState >= 1) {
+        applyPendingSeek()
+      } else if (targetSeek !== null) {
+        setActTime(Math.max(0, targetSeek))
+      } else {
+        setActTime(0)
+      }
+
       if (wantPlay) {
         setHasEnded(false)
-        setIsPlaying(true)
+        audio
+          .play()
+          .then(() => {
+            if (cancelled) return
+            setIsPlaying(true)
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return
+            const isAutoplayBlocked =
+              err instanceof DOMException && err.name === 'NotAllowedError'
+            if (isAutoplayBlocked) {
+              setIsPlaying(false)
+              shouldPlayOnLoadRef.current = false
+            } else {
+              audioRef.current = null
+              setVisualOnlyMode(true)
+              setIsPlaying(true)
+            }
+          })
       }
     }
 
-    if (audio.readyState >= 1) {
-      applyPendingSeek()
-    } else if (targetSeek !== null) {
-      setActTime(Math.max(0, targetSeek))
-    } else {
-      setActTime(0)
-    }
-
-    if (wantPlay) {
-      setHasEnded(false)
-      audio
-        .play()
-        .then(() => {
-          if (cancelled) return
-          setIsPlaying(true)
+    if (requiresAuthAudio) {
+      void apiFetch(src, { signal: fetchCtrl.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error(`${res.status}`)
+          return res.blob()
         })
-        .catch((err: unknown) => {
+        .then((blob) => {
           if (cancelled) return
-          const isAutoplayBlocked =
-            err instanceof DOMException && err.name === 'NotAllowedError'
-          if (isAutoplayBlocked) {
-            setIsPlaying(false)
-            shouldPlayOnLoadRef.current = false
-          } else {
-            audioRef.current = null
-            setVisualOnlyMode(true)
+          objectUrl = URL.createObjectURL(blob)
+          startAudioElement(objectUrl)
+        })
+        .catch(() => {
+          if (cancelled) return
+          setVisualOnlyMode(true)
+          if (wantPlay) {
+            setHasEnded(false)
             setIsPlaying(true)
           }
         })
+    } else {
+      startAudioElement(src)
     }
 
     return () => {
       cancelled = true
+      fetchCtrl.abort()
       stopAndReleaseAudio()
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl)
+        objectUrl = null
+      }
     }
   }, [
     open,

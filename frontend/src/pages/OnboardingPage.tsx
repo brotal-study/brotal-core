@@ -28,9 +28,10 @@ const GROQ_KEYS_URL = 'https://console.groq.com/keys'
 
 export default function OnboardingPage() {
   const navigate = useNavigate()
-  const { profile, saveProfile, systemVersion } = useAppStore()
+  const { capabilities, authUser, profile, saveProfile, systemVersion } = useAppStore()
+  const isCloud = capabilities.mode === 'cloud' || !capabilities.byok_enabled
   const [step, setStep] = useState<1 | 2>(1)
-  const [name, setName] = useState(profile?.name ?? '')
+  const [name, setName] = useState(profile?.name ?? authUser?.displayName ?? '')
   const [careers, setCareers] = useState<CareerSummary[]>([])
   const [careerId, setCareerId] = useState(profile?.careerId ?? '')
   const [uni, setUni] = useState('PUCV')
@@ -55,10 +56,12 @@ export default function OnboardingPage() {
         return nextId
       })
     })
-    getProvidersSettings()
-      .then((res) => setProvidersSettings(res))
-      .catch(() => undefined)
-  }, [])
+    if (!isCloud) {
+      getProvidersSettings()
+        .then((res) => setProvidersSettings(res))
+        .catch(() => undefined)
+    }
+  }, [isCloud])
 
   const countries = [...new Set(careers.map((c) => c.country))]
   const country = countries[0] ?? 'CL'
@@ -80,7 +83,7 @@ export default function OnboardingPage() {
     setBusy(true)
     setErrMsg(null)
     try {
-      if (saveKeys && hasTypedKey) {
+      if (!isCloud && saveKeys && hasTypedKey) {
         const payload: {
           ai_provider: 'auto'
           gemini_api_key?: string
@@ -92,14 +95,18 @@ export default function OnboardingPage() {
         setProvidersSettings(updated)
       }
       saveProfile({
-        name: name.trim() || 'Estudiante',
+        name: name.trim() || authUser?.displayName || 'Estudiante',
         mode: 'career',
         careerId,
       })
       await useAppStore.getState().loadCareer()
       navigate('/')
     } catch {
-      setErrMsg('No se pudo guardar la clave de IA. Verifica que Brotal esté activo e intenta nuevamente.')
+      setErrMsg(
+        isCloud
+          ? 'No se pudo guardar tu perfil. Intenta nuevamente.'
+          : 'No se pudo guardar la clave de IA. Verifica que Brotal esté activo e intenta nuevamente.',
+      )
     } finally {
       setBusy(false)
     }
@@ -109,6 +116,10 @@ export default function OnboardingPage() {
     e.preventDefault()
     if (!careerId) return
     setErrMsg(null)
+    if (isCloud) {
+      void finishAndEnter(false)
+      return
+    }
     setStep(2)
   }
 
@@ -132,56 +143,70 @@ export default function OnboardingPage() {
           <span className="mr-1.5 inline-block rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
             Alpha
           </span>
-          {systemVersion?.current_version ? `v${systemVersion.current_version} · ` : ''}Modo activo: Malla Ing.
-          Informática + tus propios apuntes; pronto podrás crear tus propias carreras y cursos.
+          {systemVersion?.current_version || capabilities.version
+            ? `v${systemVersion?.current_version || capabilities.version} · `
+            : ''}
+          Modo activo: Malla Ing. Informática + tus propios apuntes; pronto podrás crear tus propias carreras y cursos.
         </p>
       </div>
 
       <div>
-        <h1 className="text-2xl font-semibold">{profile ? 'Perfil local' : 'Bienvenido a Brotal'}</h1>
+        <h1 className="text-2xl font-semibold">
+          {isCloud
+            ? profile
+              ? 'Tu perfil y carrera'
+              : 'Configura tu malla'
+            : profile
+              ? 'Perfil local'
+              : 'Bienvenido a Brotal'}
+        </h1>
         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Tu perfil vive solo en este dispositivo. No hay cuentas ni login.
+          {isCloud
+            ? 'Tu progreso y árboles de estudio se sincronizan automáticamente en tu cuenta.'
+            : 'Tu perfil vive solo en este dispositivo. No hay cuentas ni login.'}
         </p>
       </div>
 
-      <nav aria-label="Pasos de configuración inicial" className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => setStep(1)}
-          aria-current={step === 1 ? 'step' : undefined}
-          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition ${
-            step === 1
-              ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
-              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current text-[11px] font-semibold">
-            {step > 1 ? <Check size={12} /> : '1'}
-          </span>
-          <span>Perfil y malla</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => careerId && setStep(2)}
-          disabled={!careerId}
-          aria-current={step === 2 ? 'step' : undefined}
-          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-            step === 2
-              ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
-              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current text-[11px] font-semibold">
-            {hasConfiguredCloudKey ? <Check size={12} /> : '2'}
-          </span>
-          <span>Conecta tu IA gratis</span>
-        </button>
-      </nav>
+      {!isCloud && (
+        <nav aria-label="Pasos de configuración inicial" className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setStep(1)}
+            aria-current={step === 1 ? 'step' : undefined}
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition ${
+              step === 1
+                ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current text-[11px] font-semibold">
+              {step > 1 ? <Check size={12} /> : '1'}
+            </span>
+            <span>Perfil y malla</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => careerId && setStep(2)}
+            disabled={!careerId}
+            aria-current={step === 2 ? 'step' : undefined}
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              step === 2
+                ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current text-[11px] font-semibold">
+              {hasConfiguredCloudKey ? <Check size={12} /> : '2'}
+            </span>
+            <span>Conecta tu IA gratis</span>
+          </button>
+        </nav>
+      )}
 
-      {step === 1 ? (
+      {step === 1 || isCloud ? (
         <form onSubmit={handleStep1Submit} className="flex flex-col gap-5">
           <label className="flex flex-col gap-1.5 text-sm font-medium">
-            Nombre local
+            {isCloud ? 'Nombre para mostrar' : 'Nombre local'}
             <input
               className={field}
               value={name}
@@ -278,8 +303,14 @@ export default function OnboardingPage() {
             </p>
           </div>
 
+          {errMsg && (
+            <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+              {errMsg}
+            </p>
+          )}
+
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
-            {profile && hasConfiguredCloudKey && (
+            {!isCloud && profile && hasConfiguredCloudKey && (
               <button
                 type="button"
                 disabled={busy || !careerId}
@@ -291,10 +322,14 @@ export default function OnboardingPage() {
             )}
             <button
               type="submit"
-              disabled={!careerId}
+              disabled={busy || !careerId}
               className="inline-flex items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
             >
-              Continuar: configurar IA gratis
+              {isCloud
+                ? busy
+                  ? 'Guardando...'
+                  : 'Guardar y entrar a Mi Malla'
+                : 'Continuar: configurar IA gratis'}
               <ArrowRight size={16} />
             </button>
           </div>

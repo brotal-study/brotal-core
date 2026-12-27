@@ -443,6 +443,7 @@ export default function EvalTab({
     answers: Record<string, string>
   } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [evalError, setEvalError] = useState<string | null>(null)
   const [regeneratingQuestions, setRegeneratingQuestions] = useState(false)
   const [regenOrigin, setRegenOrigin] = useState<'top' | 'bottom'>('top')
   const evalProgress = useTimedProgress(busy, EVAL_STAGES, 9000)
@@ -509,6 +510,7 @@ export default function EvalTab({
     const submittedPrompts = order
     const submittedAnswers = { ...answers }
     setBusy(true)
+    setEvalError(null)
     try {
       const res = await onSubmit({
         answers: submittedPrompts.map((q) => ({ prompt_id: q.id, text: submittedAnswers[q.id] ?? '' })),
@@ -516,6 +518,12 @@ export default function EvalTab({
       setEvaluatedSnapshot({ prompts: submittedPrompts, answers: submittedAnswers })
       setResult(res)
       setPhase('result')
+    } catch (err) {
+      setEvalError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'No se pudo completar la evaluación. Tus respuestas siguen guardadas aquí.',
+      )
     } finally {
       setBusy(false)
     }
@@ -528,18 +536,26 @@ export default function EvalTab({
     setCovered(new Set())
     setEvaluatedSnapshot(null)
     setResult(null)
+    setEvalError(null)
     setPhase('answering')
   }
 
   const handleRegenerateQuestions = async (source: 'top' | 'bottom' = 'top') => {
     setRegenOrigin(source)
     setRegeneratingQuestions(true)
+    setEvalError(null)
     try {
       await onRegenerateQuestions()
       setCovered(new Set())
       setEvaluatedSnapshot(null)
       setResult(null)
       setPhase('answering')
+    } catch (err) {
+      setEvalError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'No se pudieron generar nuevas preguntas en este momento.',
+      )
     } finally {
       setRegeneratingQuestions(false)
     }
@@ -548,6 +564,7 @@ export default function EvalTab({
   const startSelfReview = () => {
     const auto = previewGrade(node, answers)
     setCovered(new Set(auto.filter((f) => f.covered).map((f) => `${f.prompt_id}::${f.point_index}`)))
+    setEvalError(null)
     setPhase('self_review')
   }
 
@@ -555,6 +572,7 @@ export default function EvalTab({
     const submittedPrompts = order
     const submittedAnswers = { ...answers }
     setBusy(true)
+    setEvalError(null)
     try {
       const res = await onSubmit({
         answers: submittedPrompts.map((q) => ({ prompt_id: q.id, text: submittedAnswers[q.id] ?? '' })),
@@ -563,6 +581,12 @@ export default function EvalTab({
       setEvaluatedSnapshot({ prompts: submittedPrompts, answers: submittedAnswers })
       setResult(res)
       setPhase('result')
+    } catch (err) {
+      setEvalError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'No se pudo registrar la evaluación. Tus respuestas siguen aquí.',
+      )
     } finally {
       setBusy(false)
     }
@@ -671,6 +695,15 @@ export default function EvalTab({
           label={regenProgress.label}
           elapsedSec={regenProgress.elapsedSec}
         />
+      )}
+
+      {evalError && (
+        <div
+          role="alert"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          {evalError}
+        </div>
       )}
 
       {phase === 'answering' && (
