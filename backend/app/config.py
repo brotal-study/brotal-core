@@ -12,8 +12,23 @@ import os
 from pathlib import Path
 from typing import Literal
 
+
+def _resolve_repo_root() -> Path:
+    env_root = os.environ.get("BROTAL_REPO_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "VERSION").is_file() or (candidate / "fixtures").is_dir():
+        return candidate
+    cwd = Path.cwd()
+    for probe in (cwd, cwd.parent):
+        if (probe / "VERSION").is_file() or (probe / "fixtures").is_dir():
+            return probe
+    return candidate
+
+
 DEFAULT_BROTAL_HOME = Path.home() / ".brotal"
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = _resolve_repo_root()
 GITHUB_REPO = "brotal-study/brotal-core"
 
 DEFAULT_APP_MODE: Literal["local", "cloud"] = "local"
@@ -49,6 +64,11 @@ DEFAULT_CLOUD_PLUS_MAX_PAGES = 150
 
 DEFAULT_R2_BUCKET = "brotal-tts-cache"
 DEFAULT_R2_REGION = "auto"
+
+DEFAULT_PLUS_PASS_DAYS = 30
+DEFAULT_PLUS_PASS_PRICE_CLP = 5990
+DEFAULT_PLUS_PASS_TITLE = "Brotal Cloud Plus — Pase 30 días"
+DEFAULT_MP_API_BASE_URL = "https://api.mercadopago.com"
 
 
 def version_file_path() -> Path:
@@ -404,6 +424,69 @@ def get_r2_region() -> str:
 def get_cloud_tts_fallback_dir() -> str:
     """Devuelve CLOUD_TTS_FALLBACK_DIR (opcional; vacio usa directorio temporal del sistema)."""
     return get_secret("CLOUD_TTS_FALLBACK_DIR", "")
+
+
+def get_mp_access_token() -> str:
+    """Devuelve MP_ACCESS_TOKEN para crear preferencias y consultar pagos en Mercado Pago."""
+    return get_secret("MP_ACCESS_TOKEN", "")
+
+
+def get_mp_webhook_secret() -> str:
+    """Devuelve MP_WEBHOOK_SECRET para verificar la firma HMAC de webhooks de Mercado Pago."""
+    return get_secret("MP_WEBHOOK_SECRET", "")
+
+
+def get_mp_api_base_url() -> str:
+    """Devuelve la URL base de la API de Mercado Pago (override util para tests/proxy)."""
+    return get_secret("MP_API_BASE_URL", DEFAULT_MP_API_BASE_URL).rstrip("/") or DEFAULT_MP_API_BASE_URL
+
+
+def get_mp_use_sandbox() -> bool:
+    """Devuelve True si MP_USE_SANDBOX=1/true para redirigir al sandbox_init_point de Mercado Pago."""
+    return get_secret("MP_USE_SANDBOX", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_plus_pass_price_clp() -> int:
+    """Devuelve el precio entero en CLP del Pase Plus 30 dias (default 5990 CLP)."""
+    raw = get_secret("MP_PLUS_30D_PRICE_CLP", "")
+    if not raw:
+        return DEFAULT_PLUS_PASS_PRICE_CLP
+    try:
+        return max(100, int(raw))
+    except ValueError:
+        return DEFAULT_PLUS_PASS_PRICE_CLP
+
+
+def get_plus_pass_days() -> int:
+    """Devuelve la cantidad de dias acreditados por el Pase Plus 30 dias (default 30)."""
+    raw = get_secret("MP_PLUS_30D_DAYS", "")
+    if not raw:
+        return DEFAULT_PLUS_PASS_DAYS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_PLUS_PASS_DAYS
+
+
+def get_plus_pass_title() -> str:
+    """Devuelve el titulo del item en Checkout Pro de Mercado Pago."""
+    return get_secret("MP_PLUS_30D_TITLE", DEFAULT_PLUS_PASS_TITLE) or DEFAULT_PLUS_PASS_TITLE
+
+
+def get_cloud_frontend_url() -> str:
+    """Devuelve CLOUD_FRONTEND_URL para back_urls de checkout (fallback primer CORS_ORIGINS valido)."""
+    explicit = get_secret("CLOUD_FRONTEND_URL", "").rstrip("/")
+    if explicit:
+        return explicit
+    for origin in get_cors_origins():
+        if origin and origin != "*":
+            return origin.rstrip("/")
+    return ""
+
+
+def get_cloud_api_public_url() -> str:
+    """Devuelve CLOUD_API_PUBLIC_URL (opcional) para construir notification_url de webhooks."""
+    return get_secret("CLOUD_API_PUBLIC_URL", "").rstrip("/")
 
 
 APP_MODE: Literal["local", "cloud"] = get_app_mode()

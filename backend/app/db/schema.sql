@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
+
 -- 1. Perfil de usuario (1 fila por user_id; id=1 conservado por retrocompatibilidad)
 CREATE TABLE IF NOT EXISTS user_profile (
   user_id           TEXT PRIMARY KEY DEFAULT 'local',
@@ -290,3 +292,18 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ingest_jobs_user_created ON ingest_jobs (user_id, created_at);
+
+-- 19. Registro idempotente de eventos de facturacion y activacion Plus (Fase 5)
+CREATE TABLE IF NOT EXISTS billing_events (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id           TEXT NOT NULL,
+  provider          TEXT NOT NULL,
+  external_id       TEXT NOT NULL UNIQUE,
+  kind              TEXT NOT NULL,
+  amount_clp        INTEGER NOT NULL DEFAULT 0 CHECK (amount_clp >= 0),
+  days_granted      INTEGER NOT NULL DEFAULT 0 CHECK (days_granted >= 0),
+  raw_status        TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_billing_events_user_created ON billing_events (user_id, created_at);

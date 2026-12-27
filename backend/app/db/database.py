@@ -706,6 +706,49 @@ def _migrate_sqlite_phase3_tables(conn: DbConnection) -> None:
             conn.execute("UPDATE ingest_jobs SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = '';")
 
 
+def _table_has_unique_index_on(conn: DbConnection, table_name: str, column_name: str) -> bool:
+    for idx in conn.execute(f"PRAGMA index_list({table_name});").fetchall():
+        if not int(idx["unique"] or 0):
+            continue
+        idx_name = str(idx["name"]).replace('"', '""')
+        cols = [
+            str(r["name"])
+            for r in conn.execute(f'PRAGMA index_info("{idx_name}");').fetchall()
+        ]
+        if cols == [column_name]:
+            return True
+    return False
+
+
+def _migrate_sqlite_billing_events(conn: DbConnection) -> None:
+    """Migra de forma idempotente columnas e indice unico de billing_events si ya existia en SQLite."""
+    if not _table_exists(conn, "billing_events"):
+        return
+    cols = _table_columns(conn, "billing_events")
+    additions: tuple[tuple[str, str], ...] = (
+        ("user_id", "TEXT NOT NULL DEFAULT ''"),
+        ("provider", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("external_id", "TEXT NOT NULL DEFAULT ''"),
+        ("kind", "TEXT NOT NULL DEFAULT 'manual_grant'"),
+        ("amount_clp", "INTEGER NOT NULL DEFAULT 0"),
+        ("days_granted", "INTEGER NOT NULL DEFAULT 0"),
+        ("raw_status", "TEXT NOT NULL DEFAULT ''"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for col_name, col_def in additions:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE billing_events ADD COLUMN {col_name} {col_def};")
+    if "created_at" not in cols:
+        conn.execute(
+            "UPDATE billing_events SET created_at = CURRENT_TIMESTAMP WHERE created_at = '';"
+        )
+    if not _table_has_unique_index_on(conn, "billing_events", "external_id"):
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_events_external_id "
+            "ON billing_events (external_id);"
+        )
+
+
 def _migrate_postgres_quota_tables(conn: DbConnection) -> None:
     """Asegura columnas e indices de usage_events y weekly_quota de forma idempotente en PostgreSQL."""
     conn.execute(
@@ -805,6 +848,31 @@ def _migrate_postgres_phase3_tables(conn: DbConnection) -> None:
     )
 
 
+def _migrate_postgres_billing_events(conn: DbConnection) -> None:
+    """Asegura columnas e indices de billing_events de forma idempotente en PostgreSQL."""
+    conn.execute(
+        """
+        ALTER TABLE billing_events
+            ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'manual',
+            ADD COLUMN IF NOT EXISTS external_id TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'manual_grant',
+            ADD COLUMN IF NOT EXISTS amount_clp INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS days_granted INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS raw_status TEXT NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_events_external_id "
+        "ON billing_events (external_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_billing_events_user_created "
+        "ON billing_events (user_id, created_at);"
+    )
+
+
 def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
     """Migra de forma no destructiva e idempotente cualquier tabla SQLite legacy al esquema multiusuario."""
     conn.commit()
@@ -824,6 +892,7 @@ def _migrate_sqlite_multitenant(conn: DbConnection) -> None:
         _migrate_sqlite_usage_events(conn)
         _migrate_sqlite_weekly_quota(conn)
         _migrate_sqlite_phase3_tables(conn)
+        _migrate_sqlite_billing_events(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -853,9 +922,12 @@ def init_db() -> None:
     conn = _connect()
     try:
         if conn.dialect == "postgres":
+            # Serializa DDL entre multiples workers uvicorn al arrancar en produccion
+            conn.execute("SELECT pg_advisory_xact_lock(728391045);")
             conn.executescript(SCHEMA_POSTGRES_PATH.read_text(encoding="utf-8"))
             _migrate_postgres_quota_tables(conn)
             _migrate_postgres_phase3_tables(conn)
+            _migrate_postgres_billing_events(conn)
             conn.commit()
             return
 

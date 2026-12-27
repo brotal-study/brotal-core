@@ -19,10 +19,35 @@ export default function App() {
   const bootstrap = useAppStore((s) => s.bootstrap)
   const profile = useAppStore((s) => s.profile)
   const theme = useAppStore((s) => s.theme)
+  const refreshQuota = useAppStore((s) => s.refreshQuota)
 
   useEffect(() => {
     void bootstrap()
   }, [bootstrap])
+
+  useEffect(() => {
+    if (capabilities.mode !== 'cloud' || !authUser) return
+    const params = new URLSearchParams(window.location.search)
+    const billingStatus = params.get('billing')
+    if (!billingStatus) return
+
+    void refreshQuota()
+    const timer =
+      billingStatus === 'success' || billingStatus === 'pending'
+        ? window.setTimeout(() => {
+            void refreshQuota()
+          }, 2500)
+        : null
+
+    params.delete('billing')
+    const qs = params.toString()
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`
+    window.history.replaceState({}, '', nextUrl)
+
+    return () => {
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [capabilities.mode, authUser, refreshQuota])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
