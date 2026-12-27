@@ -356,9 +356,10 @@ def close_db_pool() -> None:
 def open_sqlite_connection() -> DbConnection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = sqlite3.connect(str(path), check_same_thread=False)
+    raw = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
     raw.row_factory = sqlite3.Row
     raw.execute("PRAGMA foreign_keys = ON;")
+    raw.execute("PRAGMA busy_timeout = 15000;")
     return DbConnection(raw, "sqlite")
 
 

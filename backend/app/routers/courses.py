@@ -19,6 +19,7 @@ from fastapi import (
 from pydantic import ValidationError
 
 from app.cloud.auth import CurrentUserDep
+from app.cloud.quota import QuotaGuardDep, estimate_ingest_units
 from app.db.adapter import DbConnection, DbRowLike
 from app.db.chunk_store import ChunkSearchStore
 from app.db.database import ensure_user_profile, get_conn
@@ -214,6 +215,7 @@ def post_install_pack(
 async def post_ingest_local(
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
     course_code: Annotated[str, Form()],
     title: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()],
@@ -244,23 +246,41 @@ async def post_ingest_local(
         raw = await up.read()
         file_tuples.append((up.filename or "apunte.txt", raw))
 
-    try:
-        return ingest_local_files(
-            conn,
-            course_code=course_code,
-            title=title,
-            career_id=effective_career_id,
-            world_metaphor=world_metaphor,
-            files=file_tuples,
-            preferred_provider=ai_provider,
-            mode=mode,
-            explanation_style=explanation_style,
-            question_style=question_style,
-            engine_type=engine_type,
-            user_id=current_user.id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Liberar cualquier transaccion implicita (ensure_user_profile) antes de reservar cuota
+    conn.commit()
+    est_units = estimate_ingest_units(file_tuples, mode=mode)
+    with quota_guard.consume(
+        user=current_user,
+        action="ingest",
+        units=est_units,
+        course_id=course_code,
+    ) as reservation:
+        try:
+            result = ingest_local_files(
+                conn,
+                course_code=course_code,
+                title=title,
+                career_id=effective_career_id,
+                world_metaphor=world_metaphor,
+                files=file_tuples,
+                preferred_provider=ai_provider,
+                mode=mode,
+                explanation_style=explanation_style,
+                question_style=question_style,
+                engine_type=engine_type,
+                user_id=current_user.id,
+            )
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            conn.rollback()
+            raise
+        reservation.note_provider(str(result.get("provider") or ""))
+        if result.get("course_id"):
+            reservation.course_id = str(result["course_id"])
+    return result
 
 
 @router.patch("/courses/{course_id}", response_model=CourseOut)

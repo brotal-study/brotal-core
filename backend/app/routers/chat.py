@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.cloud.auth import CurrentUserDep
+from app.cloud.quota import QuotaGuardDep
 from app.db.adapter import DbConnection
 from app.db.chunk_store import ChunkSearchStore
 from app.db.database import ensure_user_profile, get_conn
@@ -219,6 +220,7 @@ def post_chat_message(
     body: ChatRequest,
     conn: DbConn,
     current_user: CurrentUserDep,
+    quota_guard: QuotaGuardDep,
 ) -> ChatResponse:
     course_row = resolve_course_row(conn, course_id, user_id=current_user.id)
     if course_row is None:
@@ -271,17 +273,6 @@ def post_chat_message(
     ).fetchall()
     recent_history = list(reversed(history_rows))
 
-    # Guardar mensaje del usuario con RETURNING (compatible SQLite >= 3.35 y PostgreSQL)
-    user_row = conn.execute(
-        """
-        INSERT INTO chat_messages (user_id, course_id, node_id, role, content)
-        VALUES (?, ?, ?, 'user', ?)
-        RETURNING id, course_id, node_id, role, content, created_at;
-        """,
-        (current_user.id, real_id, body.node_id, user_text),
-    ).fetchone()
-    assert user_row is not None
-
     ensure_user_profile(conn, current_user.id, display_name=current_user.display_name)
     prof = conn.execute(
         "SELECT ai_provider FROM user_profile WHERE user_id = ?;",
@@ -331,24 +322,44 @@ def post_chat_message(
         llm_messages.append({"role": h["role"], "content": h["content"]})
     llm_messages.append({"role": "user", "content": user_text})
 
-    try:
-        comp = ai_router.complete_chat(llm_messages, preferred_provider=ai_provider, temperature=0.3)
-        reply_text = _strip_emojis(comp.text)
-        provider_used = comp.provider
-    except AiProviderError:
-        reply_text = _local_tutor_fallback(
-            course_title=course_row["title"],
-            node_id=body.node_id if node_title else None,
-            node_title=node_title,
-            node_story=node_story,
-            node_rubric=node_rubric,
-            fts_snippets=fts_snippets,
-            course_nodes=course_nodes,
-            user_msg=user_text,
-        )
-        provider_used = "local_fallback"
+    # Liberar cualquier transaccion implicita (ensure_user_profile) antes de reservar cuota
+    conn.commit()
+    with quota_guard.consume(
+        user=current_user,
+        action="chat",
+        course_id=real_id,
+        node_id=body.node_id,
+    ) as reservation:
+        try:
+            comp = ai_router.complete_chat(llm_messages, preferred_provider=ai_provider, temperature=0.3)
+            reply_text = _strip_emojis(comp.text)
+            provider_used = comp.provider
+            reservation.note_provider(comp.provider, comp.model)
+        except AiProviderError:
+            reply_text = _local_tutor_fallback(
+                course_title=course_row["title"],
+                node_id=body.node_id if node_title else None,
+                node_title=node_title,
+                node_story=node_story,
+                node_rubric=node_rubric,
+                fts_snippets=fts_snippets,
+                course_nodes=course_nodes,
+                user_msg=user_text,
+            )
+            provider_used = "local_fallback"
 
     suggested_nodes = _extract_suggested_nodes(reply_text, nodes_by_id)
+
+    # Guardar mensajes del usuario y asistente tras validar cuota (compatible SQLite >= 3.35 y PostgreSQL)
+    user_row = conn.execute(
+        """
+        INSERT INTO chat_messages (user_id, course_id, node_id, role, content)
+        VALUES (?, ?, ?, 'user', ?)
+        RETURNING id, course_id, node_id, role, content, created_at;
+        """,
+        (current_user.id, real_id, body.node_id, user_text),
+    ).fetchone()
+    assert user_row is not None
 
     asst_row = conn.execute(
         """
